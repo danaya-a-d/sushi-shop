@@ -1,25 +1,14 @@
-import { INestApplication } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
-import { App } from 'supertest/types.js';
-import { AppModule } from '../src/app.module.js';
-import { configureApp } from '../src/app.setup.js';
+import { createConfiguredApp } from './support/create-app.js';
 
 // На Vercel Services путь /api/... доходит до NestJS без изменений, поэтому с API_PREFIX=/api
 // все маршруты живут под /api, а без префикса (локальная разработка) — как раньше.
 describe('API_PREFIX (e2e)', () => {
-  const create = async (apiPrefix: string) => {
-    const moduleRef = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
-    const app: INestApplication<App> = moduleRef.createNestApplication();
-    configureApp(app, { apiPrefix });
-    await app.init();
-    return app;
-  };
+  const create = (apiPrefix: string) => createConfiguredApp({ apiPrefix });
 
   describe('с префиксом api', () => {
-    let app: INestApplication<App>;
+    let app: NestExpressApplication;
     beforeAll(async () => {
       app = await create('api');
     });
@@ -43,7 +32,7 @@ describe('API_PREFIX (e2e)', () => {
   });
 
   describe('без префикса', () => {
-    let app: INestApplication<App>;
+    let app: NestExpressApplication;
     beforeAll(async () => {
       app = await create('');
     });

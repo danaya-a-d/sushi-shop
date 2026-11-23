@@ -1,12 +1,19 @@
 import { Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { CatalogModule } from './catalog/catalog.module.js';
+import { CheckoutModule } from './checkout/checkout.module.js';
+import { ApiExceptionFilter } from './common/api-exception.filter.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 
 @Module({
-  imports: [PrismaModule, CatalogModule],
+  imports: [PrismaModule, CatalogModule, CheckoutModule],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    // Через модуль, а не useGlobalFilters: фильтр работает и в e2e-тестах без configureApp
+    { provide: APP_FILTER, useClass: ApiExceptionFilter },
+  ],
 })
 export class AppModule {}

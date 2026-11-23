@@ -1,22 +1,14 @@
-import { INestApplication } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
-import { App } from 'supertest/types.js';
-import { AppModule } from '../src/app.module.js';
-import { configureApp } from '../src/app.setup.js';
+import { createConfiguredApp } from './support/create-app.js';
 
 describe('CORS (e2e)', () => {
-  let app: INestApplication<App>;
+  let app: NestExpressApplication;
   const previous = process.env.WEB_ORIGINS;
 
   beforeAll(async () => {
     process.env.WEB_ORIGINS = 'http://localhost:3000';
-    const moduleRef = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
-    app = moduleRef.createNestApplication();
-    configureApp(app);
-    await app.init();
+    app = await createConfiguredApp();
   });
 
   afterAll(async () => {

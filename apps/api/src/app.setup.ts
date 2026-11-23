@@ -1,4 +1,37 @@
-import type { INestApplication } from '@nestjs/common';
+import { BadRequestException, type NestApplicationOptions } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import type { NextFunction, Request, Response } from 'express';
+
+/**
+ * Максимальный размер JSON-тела запроса. Самый большой будущий запрос (заказ из 50 позиций
+ * с адресом и комментарием) занимает несколько килобайт, так что запас десятикратный.
+ */
+export const JSON_BODY_LIMIT = '16kb';
+
+/**
+ * Опции создания приложения, общие для main.ts и e2e-тестов. Встроенные парсеры NestJS
+ * (JSON и urlencoded, по 100 КБ) отключены: API принимает только JSON, его парсер
+ * с ограничением размера подключает configureApp.
+ */
+export const nestAppOptions: NestApplicationOptions = { bodyParser: false };
+
+/**
+ * Express-обработчик ошибок сразу за JSON-парсером. Некорректный JSON NestJS превращает
+ * в 400 с текстом SyntaxError, а сообщения V8 могут содержать фрагмент тела запроса
+ * (например, телефон из формы). Поэтому ошибка разбора заменяется нейтральной.
+ */
+export function hideJsonParseErrorDetails(
+  error: unknown,
+  _request: Request,
+  _response: Response,
+  next: NextFunction,
+): void {
+  const isParseError =
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { type?: unknown }).type === 'entity.parse.failed';
+  next(isParseError ? new BadRequestException('Malformed JSON body') : error);
+}
 
 /** Список разрешённых origin из WEB_ORIGINS (через запятую). Пусто — CORS не включается. */
 export function parseAllowedOrigins(value = process.env.WEB_ORIGINS): string[] {
@@ -17,15 +50,20 @@ export function parseApiPrefix(value = process.env.API_PREFIX): string {
 }
 
 /**
- * Настройка приложения, общая для main.ts и e2e-тестов. CORS нужен браузерной корзине,
- * если frontend на другом origin (локальная разработка): разрешены только перечисленные origin
- * и только чтение. На Vercel сайт и API на одном origin, WEB_ORIGINS там не нужен.
- * Серверные запросы Next.js CORS не используют.
+ * Настройка приложения, общая для main.ts и e2e-тестов (приложение создаётся с nestAppOptions).
+ *
+ * Тело запроса: только JSON не больше JSON_BODY_LIMIT; больше — 413 в едином формате ошибок.
+ *
+ * CORS нужен браузерной корзине, если frontend на другом origin (локальная разработка): разрешены
+ * только перечисленные origin и только чтение. На Vercel сайт и API на одном origin, WEB_ORIGINS
+ * там не нужен. Серверные запросы Next.js CORS не используют.
  */
 export function configureApp(
-  app: INestApplication,
+  app: NestExpressApplication,
   { apiPrefix = parseApiPrefix() }: { apiPrefix?: string } = {},
 ): void {
+  app.useBodyParser('json', { limit: JSON_BODY_LIMIT });
+  app.use(hideJsonParseErrorDetails);
   if (apiPrefix) {
     app.setGlobalPrefix(apiPrefix);
   }
