@@ -47,6 +47,12 @@ optional.
   never loses the cookie that proves ownership.
 - Lifetime: 7 days after the last order (each successful order extends it). An expired or lost cookie means the guest
   can no longer see the order on the site; the order stays in the database.
+- `POST /guest-session` with a valid, unexpired cookie keeps the session (no new row, the expiry is not extended);
+  a missing, malformed, unknown or expired cookie gets a new session. `Cache-Control: no-store`.
+- `Secure` is on unless `GUEST_COOKIE_SECURE=false` (local development over http only).
+- **Expiry does not delete the row.** An expired session is simply no longer accepted. A session that owns orders
+  cannot be deleted (`onDelete: Restrict`). The cleanup and retention policy is decided separately, together with
+  orders and accounts.
 - Access check in one place: `canReadOrder(order, viewer)`. Anything else than the owner gets 404, so the existence of
   an order is not revealed. Knowing an order id is never enough.
 - Future accounts: `viewer` gains `userId` and `role`; `Order.userId` is added together with the `User` model.
@@ -60,12 +66,21 @@ optional.
 `SameSite=Lax` is one layer, not the only one. State-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) also pass a
 server-side origin check:
 
-- if the `Origin` header is present, it must equal the request's own origin or one of `WEB_ORIGINS`;
+- if the `Origin` header is present, it must be in an explicit allowlist: `WEB_ORIGINS` plus the current Vercel
+  deployment's addresses from platform system variables (`VERCEL_URL`, `VERCEL_BRANCH_URL`,
+  `VERCEL_PROJECT_PRODUCTION_URL`, as `https://…`); `Origin: null` is rejected;
 - `Sec-Fetch-Site: cross-site` is rejected;
 - requests without `Origin` (non-browser clients) are allowed; they carry no victim's cookies.
-- The body must be `application/json` (415 otherwise), so a cross-site HTML form cannot produce a valid request.
+- A request with a body must be `application/json` (415 otherwise), so a cross-site HTML form cannot produce a valid
+  request. Requests without a body (`POST /guest-session`) pass.
 
-Rejected requests get 403 `FORBIDDEN_ORIGIN`. Implemented together with the first state-changing endpoint.
+The request's own origin is **not** derived from `Host` or `X-Forwarded-*`: request headers are not proof of the
+site's address. A legitimate domain missing from the list gets a 403 instead of granting extra access; additional
+domains (a custom domain, other production aliases) are added to `WEB_ORIGINS`. Whether the system variables reach
+the API service on Vercel Services must be verified on a Preview deployment.
+
+Both checks run before the body is parsed. Rejected requests get 403 `FORBIDDEN_ORIGIN` or 415
+`UNSUPPORTED_MEDIA_TYPE`.
 
 ## Idempotency
 
@@ -126,7 +141,7 @@ later.
 | # | Stage | Status |
 | --- | --- | --- |
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
-| 2 | Migration, guest session, origin check | — |
+| 2 | Migration, guest session, origin check | implemented locally; Neon Preview migration and Preview checks pending |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | — |
 | 4 | `GET /orders/:id`, access check | — |
 | 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |

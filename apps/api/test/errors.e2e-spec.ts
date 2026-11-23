@@ -4,8 +4,8 @@ import { JSON_BODY_LIMIT } from '../src/app.setup.js';
 import { createConfiguredApp } from './support/create-app.js';
 
 // Формат ошибок и обработка тела запроса на уровне всего приложения.
-// POST-маршрутов пока нет: парсер тела работает до маршрутизации, поэтому ошибки парсера
-// проверяются на любом пути, а сам запрос затем получает 404.
+// Парсер тела работает до маршрутизации, поэтому ошибки парсера проверяются на пути без
+// POST-обработчика (/checkout/options): запрос, прошедший парсер, получает 404.
 describe('Ошибки и тело запроса (e2e)', () => {
   let app: NestExpressApplication;
 
@@ -73,13 +73,17 @@ describe('Ошибки и тело запроса (e2e)', () => {
     expect(JSON.stringify(res.body)).not.toContain('7701');
   });
 
-  it('urlencoded-тело не разбирается: встроенные парсеры NestJS отключены', async () => {
-    // Без парсера тело просто не читается; запрос доходит до маршрутизации и получает 404,
-    // а не 413, даже если превышает лимит
-    await request(server())
+  it('urlencoded-тело отклоняется 415 до чтения: принимается только JSON', async () => {
+    // Тело не читается вовсе, поэтому даже сверх лимита ответ 415, а не 413
+    const res = await request(server())
       .post('/checkout/options')
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .send(`comment=${'x'.repeat(17 * 1024)}`)
-      .expect(404);
+      .expect(415);
+    expect(res.body).toEqual({
+      statusCode: 415,
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      message: 'Request body must be application/json',
+    });
   });
 });

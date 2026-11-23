@@ -1,10 +1,27 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import {
+  getMutationOrigins,
   hideJsonParseErrorDetails,
   parseAllowedOrigins,
   parseApiPrefix,
 } from './app.setup.js';
+
+describe('getMutationOrigins', () => {
+  it('объединяет WEB_ORIGINS и адреса деплоя Vercel без повторов', () => {
+    expect(
+      getMutationOrigins({
+        WEB_ORIGINS: 'http://localhost:3000, https://shop.example/',
+        VERCEL_URL: 'app-abc-team.vercel.app',
+        VERCEL_PROJECT_PRODUCTION_URL: 'shop.example',
+      }),
+    ).toEqual(['http://localhost:3000', 'https://shop.example', 'https://app-abc-team.vercel.app']);
+  });
+
+  it('без настроек список пуст: принимаются только запросы без Origin', () => {
+    expect(getMutationOrigins({})).toEqual([]);
+  });
+});
 
 describe('hideJsonParseErrorDetails', () => {
   const run = (error: unknown) => {

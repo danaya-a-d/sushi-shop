@@ -1,6 +1,12 @@
 import { BadRequestException, type NestApplicationOptions } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import cookieParser from 'cookie-parser';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  createOriginCheck,
+  requireJsonBody,
+  vercelDeploymentOrigins,
+} from './common/request-guards.js';
 
 /**
  * Максимальный размер JSON-тела запроса. Самый большой будущий запрос (заказ из 50 позиций
@@ -50,7 +56,19 @@ export function parseApiPrefix(value = process.env.API_PREFIX): string {
 }
 
 /**
+ * Origin, с которых принимаются изменяющие запросы: WEB_ORIGINS и адреса текущего деплоя Vercel
+ * из системных переменных платформы. Дополнительные домены (например, собственный) добавляются
+ * в WEB_ORIGINS.
+ */
+export function getMutationOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [...new Set([...parseAllowedOrigins(env.WEB_ORIGINS), ...vercelDeploymentOrigins(env)])];
+}
+
+/**
  * Настройка приложения, общая для main.ts и e2e-тестов (приложение создаётся с nestAppOptions).
+ *
+ * Изменяющие запросы (POST, PUT, PATCH, DELETE) проходят проверку origin и типа тела до разбора
+ * тела: чужой запрос отклоняется, не будучи прочитанным.
  *
  * Тело запроса: только JSON не больше JSON_BODY_LIMIT; больше — 413 в едином формате ошибок.
  *
@@ -62,6 +80,9 @@ export function configureApp(
   app: NestExpressApplication,
   { apiPrefix = parseApiPrefix() }: { apiPrefix?: string } = {},
 ): void {
+  app.use(createOriginCheck(getMutationOrigins()));
+  app.use(requireJsonBody);
+  app.use(cookieParser());
   app.useBodyParser('json', { limit: JSON_BODY_LIMIT });
   app.use(hideJsonParseErrorDetails);
   if (apiPrefix) {
