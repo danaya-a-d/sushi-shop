@@ -86,7 +86,13 @@ web (server components) ──► api, through a Vercel Service Binding
 - The promo-code field is shown but inactive, and "pay by card on the website" is not offered yet.
 - Next.js image optimization is temporarily disabled (`images.unoptimized`), because `/_next/image` does not work under
   Vercel Services Beta yet; images are served as-is.
-- Authentication and an admin area are out of scope for the MVP.
+
+**Planned**
+
+- Customer registration and sign-in, with guest checkout still available.
+- Customer account with profile and order history, including linking earlier guest orders.
+- Admin panel: order and status management, catalog and availability management.
+- Separate order and payment statuses with a test online payment provider confirmed on the server.
 
 ## Running locally
 
