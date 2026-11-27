@@ -130,6 +130,12 @@ assumed; until then the WAF rule is only considered verified for Production.
 - Migrations are applied to Neon only by the project owner, before deploying code that depends on them. Migrations
   are additive, so old code keeps working with the new schema.
 
+### Migration status
+
+| Migration | Local / test | Neon Preview | Neon Production |
+| --- | --- | --- | --- |
+| `20261124000000_orders_guest_sessions` | applied | applied | **not applied**: must be applied by the owner before the branch is merged into `main` |
+
 ## Order and payment status
 
 `POST /orders` always sets `status = NEW` and `paymentStatus = UNPAID`; clients cannot set statuses. Status transition
@@ -141,7 +147,7 @@ later.
 | # | Stage | Status |
 | --- | --- | --- |
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
-| 2 | Migration, guest session, origin check | implemented locally; Neon Preview migration and Preview checks pending |
+| 2 | Migration, guest session, origin check | done (Preview verified) |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | — |
 | 4 | `GET /orders/:id`, access check | — |
 | 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |
