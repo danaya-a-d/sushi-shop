@@ -263,8 +263,8 @@ later.
 | --- | --- | --- |
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
 | 2 | Migration, guest session, origin check | done (Preview verified) |
-| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | implemented locally; Preview checks pending |
-| 4 | `GET /orders/:id`, access check | implemented locally; Preview checks pending |
+| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
+| 4 | `GET /orders/:id`, access check | done (Preview verified) |
 | 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |
 | 6b | Frontend: order submission, retries, order result page | — |
