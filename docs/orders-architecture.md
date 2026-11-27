@@ -232,9 +232,10 @@ order data.
 
 Two layers, no Redis:
 
-1. **Vercel WAF**: `POST` to `/api/orders` or `/api/guest-session`, 40 requests per 10 minutes per IP, action 429.
-   The exact rule, the reasoning and the test procedure are in "Platform protection: Vercel WAF" below. WAF 429
-   responses do not use our error format (see above).
+1. **Vercel WAF**: `POST` to exactly `/api/orders` or `/api/guest-session`, 40 requests per 10 minutes per IP,
+   action 429. Active on Preview; Production gets it at the merge. The exact rule, the reasoning and the test results
+   are in "Platform protection: Vercel WAF" below. WAF 429 responses do not use our error format and carry no
+   `Retry-After` (see there).
 2. **Per guest session in the database: strict, not approximate.** Order creation runs in a transaction that first
    locks the guest session row (`SELECT … FOR UPDATE`). Within that lock it checks the idempotency key, then counts the
    session's orders in the last 10 minutes and rejects with 429 above 5. Requests of one session are serialized, so
@@ -268,29 +269,31 @@ project firewall settings, so this section is its source of truth: any change is
 
 ### The rule
 
+The active rule (`rule_rate_limit_order_and_guest_session_creation_ZzU8ut`, published with the Vercel CLI on
+2026-11-27):
+
 ```json
 {
   "name": "Rate limit order and guest session creation",
-  "description": "POST /api/orders and POST /api/guest-session: 40 requests per 10 minutes per IP",
+  "description": "Preview only, Log: POST /api/orders and POST /api/guest-session (exact paths), 40 requests per 600 s per IP",
   "active": true,
   "conditionGroup": [
     {
       "conditions": [
+        { "type": "environment", "op": "eq", "value": "preview" },
         { "type": "method", "op": "eq", "value": "POST" },
-        { "type": "path", "op": "pre", "value": "/api/orders" }
-      ]
-    },
-    {
-      "conditions": [
-        { "type": "method", "op": "eq", "value": "POST" },
-        { "type": "path", "op": "pre", "value": "/api/guest-session" }
+        {
+          "type": "path",
+          "op": "inc",
+          "value": ["/api/orders", "/api/orders/", "/api/guest-session", "/api/guest-session/"]
+        }
       ]
     }
   ],
   "action": {
     "mitigate": {
       "action": "rate_limit",
-      "rateLimit": { "algo": "fixed_window", "window": 600, "limit": 40, "keys": ["ip"], "action": "log" },
+      "rateLimit": { "algo": "fixed_window", "window": 600, "limit": 40, "keys": ["ip"], "action": "rate_limit" },
       "redirect": null,
       "actionDuration": null
     }
@@ -298,25 +301,29 @@ project firewall settings, so this section is its source of truth: any change is
 }
 ```
 
-- **Grouping.** Conditions inside a group are combined with AND, groups with OR. The rule is
-  `(POST AND /api/orders…) OR (POST AND /api/guest-session…)`, so `POST` is repeated in both groups.
-  - A `GET` never matches. Neither does any other path: the catalog, `/checkout/options` and `GET /orders/:id` stay
-    outside the limit.
-  - Both groups share one counter per IP.
-- **Prefix, not equality** (`pre`). The prefix also covers `/api/orders/` and future order mutations such as
-  `POST /api/orders/:id/…`. Nothing else starts with these prefixes.
+The description still says "Log": it was written for the Log stage and is updated together with the Production
+change at the merge.
+
+- **One group, AND.** `Preview AND POST AND the path is one of the set`. A `GET` never matches, and neither does any
+  other path: the catalog, `/checkout/options` and `GET /orders/:id` stay outside the limit. Both paths share one
+  counter per IP.
+- **Exact set of paths (`inc`), not a prefix (`pre`).** The limit is meant for order and session creation only.
+  - A prefix would also catch future order mutations (`POST /api/orders/:id/cancel`, a payment start) and any path
+    that merely starts with the same characters (`/api/orders-export`, `/api/guest-sessions`).
+  - New mutation routes get their own limits when they are added.
+  - The set includes the trailing-slash variants because Express accepts them.
 - **Path variants.** Express routes case-insensitively and accepts a trailing slash by default. Checked locally:
   - `/api/Orders`, `/API/orders`, `/api/ORDERS` and `/api/orders/` all reach the order handler;
   - `/api//orders`, `/api/%6Frders` and `/api/orders;x` get 404.
 
-  The WAF rule configuration page states that "All operators are case insensitive", and the prefix covers the
-  trailing slash, so these variants are expected to match the rule. This is confirmed in Log mode (see the test
-  procedure) rather than assumed. The documentation does not describe how Request Path is normalized (encoding,
-  double slashes). Express routing is not changed; that is reconsidered only if Log mode shows a variant that reaches
-  a handler without matching.
-- **Environment condition.** The WAF also offers an Environment parameter (Preview or Production). The rule does not
-  use it, so it applies wherever the WAF applies; its existence suggests that rules can match Preview traffic, which
-  the test confirms.
+  The WAF documentation states that "All operators are case insensitive". The Preview tests confirm it: `/api/Orders`
+  and `/api/orders/` were counted and limited. Firewall Traffic records the path as sent, without normalization.
+  Express routing is not changed.
+- **Environment condition: Preview only, for now.** The WAF configuration is project-wide, so without this condition
+  the rule would also apply to Production. Production gets the rule at the merge (see the runbook), when its code
+  has these routes.
+- **Deployment Protection runs before the custom WAF rules.** Requests stopped by it never reach the rule; tests on
+  protected Preview deployments use a share link.
 - **Limit: 40 per 10 minutes.**
   - One checkout takes 2–4 requests: the session, the order, a possible retry after `CART_CHANGED`.
   - Five orders in a row (the per-session limit) fit in about 20 requests, which leaves room for users behind a
@@ -326,8 +333,15 @@ project firewall settings, so this section is its source of truth: any change is
 - **Key: IP, not JA4.** JA4 fingerprints the TLS client and is the same for everyone using the same browser build,
   so it would turn the limit into a shared one.
 - **Action: 429**, not Challenge (made for pages; it breaks `fetch`) and not Deny (403 is indistinguishable from
-  `FORBIDDEN_ORIGIN`). The rule starts with the follow-up action `log`, which is switched to `rate_limit` (429) after
-  testing.
+  `FORBIDDEN_ORIGIN`). The rule went through Log first, then was switched to `rate_limit`.
+- **The WAF 429 response** (recorded on Preview):
+  - headers: `content-type: application/json`, `cache-control: private, no-store, max-age=0`,
+    `x-vercel-mitigated: deny`, `server: Vercel`;
+  - there is **no `Retry-After`** header;
+  - body: `{"error":{"code":"429","message":"Too Many Requests","id":"fra1::…"}}`, which is not our error format.
+
+  So the frontend recognizes the WAF 429 by its status, not its body, and waits on its own before retrying when the
+  header is absent. Our own 429 (`ORDER_RATE_LIMITED`) has our body and `Retry-After`.
 - **Mutations come from the browser only.** Server-side requests from Next.js arrive from Vercel's addresses, so
   routing `POST /api/orders` or `/api/guest-session` through the Next.js server would put all customers under one
   counter. The frontend calls these endpoints from the browser.
@@ -336,29 +350,53 @@ project firewall settings, so this section is its source of truth: any change is
   - the database limit stays exact and independent of regions;
   - a retry with the same `Idempotency-Key` after a WAF 429 is safe.
 
-### Safe test procedure
+### Managing the rule
 
-Test requests that match the rule but write nothing: `POST /api/orders` without the guest cookie. It is rejected
-with 401 before the transaction. The current Production code has no such route and answers 404.
+- The rule is managed with the Vercel CLI (`vercel firewall rules …`). The Vercel MCP connection can read the
+  firewall configuration but is not allowed to change it (403).
+- Changes are staged as drafts and checked with `rules inspect` and `diff`. `publish` shows a preview and goes live
+  only with `--confirm-name` and the preview's `--effects-digest`.
+- Changing the follow-up action with `rules update` needs the full rate limit options (`--action rate_limit`,
+  algorithm, window, requests, keys) repeated with their current values. With `--rate-limit-action` alone the CLI
+  reports "No changes detected". Conditions are kept as long as `--condition` is not passed.
+- **Rollback:** `vercel firewall rules disable "<rule>"` followed by `publish`, or restoring the previous version
+  through the Firewall Audit Log. It takes effect within seconds.
+- After a test the tester's IP stays limited on these two paths until the window ends (up to 10 minutes).
 
-1. **Precondition:** the Preview deployment runs the current branch; the SSL, region and concurrency checks are done
-   (see "Preview verification").
-2. **Log mode.** Publish the rule with `rateLimit.action = "log"`; nothing is blocked. On Preview (through a share
-   link), send 45 test requests within about a minute. Include the path variants `/api/Orders`, `/api/ORDERS` and
-   `/api/orders/`, which also get 401 without the cookie. Then check the Firewall traffic view:
-   - whether the rule matched for the Preview host at all;
-   - whether the path variants were counted;
-   - whether a few requests without the share link (stopped by Deployment Protection) are counted;
-   - that non-matching requests (`GET /api/products`, `GET /api/orders/:id`) are not.
-3. **429.** Switch the follow-up action to `rate_limit`. Repeat on Preview and expect 40 × 401, then 429:
-   - record the actual WAF 429 body and headers;
-   - confirm that a `POST /api/guest-session` from the same IP is also limited (shared counter);
-   - confirm that GET routes stay available.
-4. **Production** only if Preview turns out not to be covered, and only with separate approval. Use the same small
-   series (404 on the current code, no writes), first in Log mode.
-5. **After a test** the tester's IP stays limited on these two paths until the window ends (up to 10 minutes).
-6. **Rollback:** disable the rule, or restore the previous version through the Firewall Audit Log; this takes
-   effect within seconds.
+### Preview tests (2026-11-27)
+
+Test requests match the rule but write nothing:
+- `POST /api/orders` without the guest cookie gets 401 before the transaction;
+- `POST /api/guest-session` with a foreign `Origin` gets 403 and creates no session.
+
+None of the responses set the guest cookie, and no orders or sessions were created. The traffic was checked with
+`vercel firewall traffic list` and `traffic inspect rule <id>`.
+
+1. **Log** (version 1, 58 requests from one IP, deployment in `fra1`):
+   - 37 × `/api/orders`, then `/api/Orders`, `/api/ORDERS` and `/api/orders/`: 401;
+   - 3 × `/api/guest-session` with a foreign `Origin`: 403;
+   - 3 more × `/api/orders`: 401, nothing was blocked;
+   - the controls (`GET /api/products`, `GET /api/orders/:id`, `POST /api/orders/:id`, `POST /api/orders-export`)
+     answered normally.
+
+   Firewall Traffic: 52 `allow` and **6 `log`**, all 6 from the rule, all on the Preview host. In Log mode only the
+   requests over the limit are recorded for the rule; requests within the limit appear as `allow`.
+   - 6 = 46 − 40 means all 46 matching requests were counted, including the path variants and the session
+     requests.
+   - The controls were not counted: otherwise there would be more than 6.
+   - The per-path breakdown inside the rule is approximate (it changed between queries at the same total), so only
+     the totals are relied on.
+2. **429** (version 2, a fresh window 14 minutes after the Log test, 53 requests):
+   - 37 × `/api/orders`: 401, and 3 × `/api/guest-session`: 403. All 40 reached the API.
+   - Then 2 × `/api/orders`, 1 × `/api/guest-session`, `/api/Orders` and `/api/orders/` got **429 from the WAF**.
+     The counter is shared, and the path variants are limited.
+   - After the limit: `GET /api/products` and `GET /api/checkout/options` 200, `GET /api/orders/:id` 404,
+     `POST /api/orders/:id` 404, `POST /api/orders-export` 404. These are the API's answers, not the WAF's.
+   - Production (`sushi-shop-jet.vercel.app`) from the same IP after the limit: `GET /api/products` 200, and
+     `POST /api/orders` 404 from the current Production code, not 429.
+
+   Firewall Traffic: 48 `allow` and **5 `rate-limit`**, all 5 from the rule, on the Preview host. The 2 Production
+   requests are `allow`.
 
 ## Databases and environments
 
@@ -481,7 +519,10 @@ Performed by the owner, in this order:
 9. **Production checks:**
    - the deployment data show `regions: ["fra1"]`, and the runtime logs show `region=fra1`;
    - catalog, `/checkout/options` (including the CDN `s-maxage` hit), `POST /api/guest-session`;
-   - the WAF rule on the production domain;
+   - the WAF rule on Production:
+     - remove the `environment = preview` condition, in Log mode first, and update the description;
+     - run the same no-write series on the production domain;
+     - then switch to 429;
    - whether to create a test order in the production database is decided at that point.
 10. **Cleanup:** delete `pre-orders-migration` after a period of stable operation.
 
@@ -505,7 +546,7 @@ later.
 | 2 | Migration, guest session, origin check | done (Preview verified) |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
-| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | Preview: `verify-full`, `fra1` and concurrency verified; WAF pending |
+| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |
 | 6b | Frontend: order submission, retries, order result page | — |
 | 7 | Documentation | — |
