@@ -11,7 +11,7 @@ All paths are served under `/api` on Vercel (`API_PREFIX`); locally the API serv
 | --- | --- | --- |
 | `GET /checkout/options` | delivery fees, payment methods, currency, order total limit | 200 |
 | `POST /guest-session` | ensure a guest session: create one or confirm the current one, set the cookie | 204 |
-| `POST /orders` | create an order (guest session cookie and `Idempotency-Key` required) | 201, 400, 401, 403, 409, 413, 415, 422, 429 |
+| `POST /orders` | create an order (guest session cookie and `Idempotency-Key` required) | 201, 400, 401, 403, 409, 413, 415, 422, 429, 503 |
 | `GET /orders/:id` | read an order owned by the current viewer | 200, 404 |
 
 ## Error format
@@ -25,6 +25,97 @@ Every error response from the API has one shape:
 `errors` (field errors, `{ path, message }`) and `details` (machine-readable context, e.g. unavailable products) are
 optional. 5xx responses never contain internal details; the cause is logged on the server without request bodies or
 personal data.
+
+**Logging database errors.** Prisma and PostgreSQL error texts can contain request values: PostgreSQL puts the whole
+row into `detail` on a CHECK violation ("Failing row contains (…, name, phone, …)"), and Prisma prints query arguments
+on validation errors. For such errors the log keeps only the error class, the Prisma code, the SQLSTATE, the model,
+the constraint name and the stack frames (`apps/api/src/common/error-log.ts`). Errors raised by our own code are
+logged in full.
+
+## `POST /orders` contract
+
+```
+POST /api/orders
+Cookie: sushi_guest=<token>          required
+Idempotency-Key: <UUID>              required
+Content-Type: application/json
+```
+
+```json
+{
+  "customer": { "name": "Айгерим Сапарова", "phone": "+7 701 123-45-67" },
+  "delivery": {
+    "method": "courier",
+    "address": { "street": "Абая", "house": "10", "apartment": "5", "floor": null, "intercom": null }
+  },
+  "paymentMethod": "card_on_delivery",
+  "comment": "Без васаби",
+  "items": [{ "productId": "3", "quantity": 2 }],
+  "expectedTotalMinorUnits": 970000
+}
+```
+
+- Objects are strict: unknown fields (prices, totals, statuses) are rejected with 400.
+- `delivery.method` is `pickup` (no `address` allowed) or `courier` (`street` and `house` required).
+- Strings are trimmed. Empty optional strings mean `null`. Lengths are limited to the database columns. Control
+  characters are rejected; only `comment` may contain line breaks.
+- `items`: 1–50 positions, unique `productId`, `quantity` an integer from 1 to 99.
+- The phone number is stored as entered (after trimming). Normalization is decided together with accounts.
+
+Response `201`, `Cache-Control: no-store`, `Set-Cookie` with the session cookie:
+
+```json
+{
+  "id": "0193…", "number": 42, "status": "new", "paymentStatus": "unpaid",
+  "createdAt": "2026-11-27T10:00:00.000Z", "currency": "KZT",
+  "customer": { "name": "…", "phone": "…" },
+  "delivery": { "method": "courier", "address": { "street": "…", "house": "…", "apartment": null, "floor": null, "intercom": null } },
+  "paymentMethod": "card_on_delivery", "comment": "…",
+  "items": [{ "productId": "3", "name": "…", "weightGrams": 250, "unitPriceMinorUnits": 450000, "quantity": 2, "lineTotalMinorUnits": 900000 }],
+  "subtotalMinorUnits": 900000, "deliveryFeeMinorUnits": 70000, "totalMinorUnits": 970000
+}
+```
+
+A replay returns the same order (its current state) with `Idempotent-Replayed: true`. `productId` becomes `null` if
+the product is later deleted; the item snapshot stays.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_IDEMPOTENCY_KEY` | header missing or not a UUID |
+| 400 | `VALIDATION_FAILED` | body does not match the contract; `errors` lists one error per field path, without values |
+| 401 | `GUEST_SESSION_REQUIRED` | cookie missing, malformed, unknown or expired (not distinguished); call `POST /guest-session` and retry with the same key |
+| 403, 413, 415 | `FORBIDDEN_ORIGIN`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE` | request guards, before the body is read |
+| 409 | `PRODUCTS_UNAVAILABLE` | a product is missing or inactive; `details.productIds` (ids from the request only) |
+| 409 | `CART_CHANGED` | the server total differs from `expectedTotalMinorUnits`; `details.totalMinorUnits` |
+| 422 | `ORDER_TOTAL_LIMIT_EXCEEDED` | total above the limit from `/checkout/options`; `details.maxTotalMinorUnits` |
+| 422 | `IDEMPOTENCY_KEY_REUSED` | the key belongs to a different request or owner |
+| 429 | `ORDER_RATE_LIMITED` | more than 5 orders of the session in 10 minutes; `Retry-After` |
+| 503 | `SERVICE_UNAVAILABLE` | temporary database failure, nothing was created; `Retry-After: 1`, retry with the same key |
+
+**Processing order.** Checks that need no database come first: the cookie format (401), the key (400), the body
+(400). Then a single transaction (READ COMMITTED) runs:
+
+1. lock the guest session row (`SELECT … FOR UPDATE`); missing or expired → 401;
+2. look up the order by key: replay, or 422;
+3. per-session limit;
+4. read the products (no locks: the price is fixed at the moment it is read);
+5. compute the total; then check the limit and `expectedTotalMinorUnits`;
+6. create the order with item snapshots: `status = NEW`, `paymentStatus = UNPAID`, `createdAt` from the application
+   clock (the same clock as the session expiry and the limit window);
+7. extend the session to 7 days from now.
+
+**Time limits.** No request waits indefinitely:
+- waiting for the session lock: `lock_timeout` 3 s, so one session's requests queue for at most this long;
+- one statement: `statement_timeout` 5 s;
+- waiting for a connection to start the transaction: 5 s;
+- the whole transaction: 10 s.
+
+On a timeout, a deadlock or a lost connection the transaction is rolled back and the client gets 503. Retrying with
+the same key is safe:
+- if the order was not created, it is created;
+- if it was committed but the response was lost, the retry returns it.
+
+The server does not retry by itself.
 
 **Not every error comes from our API.** A 429 from Vercel WAF, a Vercel platform error or a network failure has a
 different body (or none). The frontend must classify responses by HTTP status first and treat our body format as
@@ -95,7 +186,11 @@ Both checks run before the body is parsed. Rejected requests get 403 `FORBIDDEN_
 | New key | order is created, 201 |
 | Same key, same fingerprint, same owner | the stored order is returned, 201 with `Idempotent-Replayed: true` |
 | Same key with a different fingerprint or owner | 422 `IDEMPOTENCY_KEY_REUSED`, no data disclosed |
-| Concurrent requests with one key | serialized (see below); the unique index is the final guard, `P2002` leads to re-reading the stored order |
+| Concurrent requests with one key | serialized by the session lock (see below). Across sessions, the unique index is the final guard: only a `P2002` on `Order_idempotencyKey_key` leads to re-reading the stored order; other unique violations are not treated as replays |
+| Failed attempt (4xx, 5xx, timeout) | rolled back, nothing is reserved; the same key can be retried |
+
+On a replay the session expiry is not extended, but the cookie is set again with the session's remaining lifetime, in
+case the browser never received the cookie from the lost first response.
 
 Lost responses: before sending, the frontend keeps `{ key, body }` in `sessionStorage` and resends it after a network
 error or a reload; the server answers with the same order. `sessionStorage` is only a retry buffer, never the source of
@@ -148,7 +243,7 @@ later.
 | --- | --- | --- |
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
 | 2 | Migration, guest session, origin check | done (Preview verified) |
-| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | — |
+| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | implemented locally; Preview checks pending |
 | 4 | `GET /orders/:id`, access check | — |
 | 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |

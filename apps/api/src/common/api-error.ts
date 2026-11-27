@@ -31,6 +31,7 @@ const DEFAULT_ERRORS: Readonly<
   415: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Unsupported media type' },
   422: { code: 'UNPROCESSABLE_ENTITY', message: 'Unprocessable entity' },
   429: { code: 'TOO_MANY_REQUESTS', message: 'Too many requests' },
+  503: { code: 'SERVICE_UNAVAILABLE', message: 'Service temporarily unavailable' },
 };
 
 const INTERNAL_ERROR = {
@@ -43,9 +44,17 @@ export function defaultError(status: number): {
   code: string;
   message: string;
 } {
-  if (status >= 500) return INTERNAL_ERROR;
-  return DEFAULT_ERRORS[status] ?? { code: 'HTTP_ERROR', message: 'Request failed' };
+  const known = DEFAULT_ERRORS[status];
+  if (known) return known;
+  return status >= 500 ? INTERNAL_ERROR : { code: 'HTTP_ERROR', message: 'Request failed' };
 }
+
+export type ApiExceptionOptions = Pick<ApiErrorBody, 'errors' | 'details'> & {
+  /** Заголовок Retry-After (429, 503): через сколько секунд имеет смысл повторить запрос */
+  retryAfterSeconds?: number;
+  /** Исходная ошибка: попадает только в серверный лог (в безопасном виде), не в ответ */
+  cause?: unknown;
+};
 
 /**
  * Ошибка с явным кодом из контракта API (например, `CART_CHANGED`).
@@ -57,8 +66,8 @@ export class ApiException extends HttpException {
     status: HttpStatus,
     readonly code: string,
     message: string,
-    readonly extra: Pick<ApiErrorBody, 'errors' | 'details'> = {},
+    readonly extra: ApiExceptionOptions = {},
   ) {
-    super(message, status);
+    super(message, status, { cause: extra.cause });
   }
 }

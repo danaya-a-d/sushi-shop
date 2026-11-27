@@ -6,10 +6,11 @@ import { CatalogModule } from './catalog/catalog.module.js';
 import { CheckoutModule } from './checkout/checkout.module.js';
 import { ApiExceptionFilter } from './common/api-exception.filter.js';
 import { GuestSessionModule } from './guest-session/guest-session.module.js';
+import { OrdersModule } from './orders/orders.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 
 @Module({
-  imports: [PrismaModule, CatalogModule, CheckoutModule, GuestSessionModule],
+  imports: [PrismaModule, CatalogModule, CheckoutModule, GuestSessionModule, OrdersModule],
   controllers: [AppController],
   providers: [
     AppService,

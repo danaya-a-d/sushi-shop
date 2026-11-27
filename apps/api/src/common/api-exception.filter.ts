@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { type ApiErrorBody, ApiException, defaultError } from './api-error.js';
+import { describeErrorForLog } from './error-log.js';
 
 /**
  * Ошибка в стиле пакета http-errors, которую бросают express-парсеры тела (body-parser):
@@ -43,11 +44,13 @@ function httpExceptionMessage(exception: HttpException): string | undefined {
  */
 export function toApiErrorBody(exception: unknown): ApiErrorBody {
   if (exception instanceof ApiException) {
+    const { errors, details } = exception.extra;
     return {
       statusCode: exception.getStatus(),
       code: exception.code,
       message: exception.message,
-      ...exception.extra,
+      ...(errors !== undefined && { errors }),
+      ...(details !== undefined && { details }),
     };
   }
 
@@ -82,14 +85,22 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const body = toApiErrorBody(exception);
 
     if (body.statusCode >= 500) {
-      // Только метод и путь без query: тело запроса и персональные данные в лог не попадают
+      // Только метод и путь без query, а ошибка — в безопасном виде (см. describeErrorForLog):
+      // тело запроса и персональные данные в лог не попадают. У ApiException логируется причина.
+      const cause =
+        exception instanceof ApiException && exception.extra.cause !== undefined
+          ? exception.extra.cause
+          : exception;
       this.logger.error(
-        `${request.method} ${request.path} failed`,
-        exception instanceof Error ? exception.stack : String(exception),
+        `${request.method} ${request.path} failed with ${body.statusCode}`,
+        describeErrorForLog(cause),
       );
     }
 
     if (response.headersSent) return;
+    const retryAfter =
+      exception instanceof ApiException ? exception.extra.retryAfterSeconds : undefined;
+    if (retryAfter !== undefined) response.setHeader('Retry-After', String(retryAfter));
     response.status(body.statusCode).json(body);
   }
 }

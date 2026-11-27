@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import type { GuestSession } from '../generated/prisma/client.js';
+import type { GuestSession, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { generateGuestToken, hashGuestToken, isWellFormedGuestToken } from './guest-token.js';
 
-/** Срок жизни сессии: 7 дней от создания, успешный заказ продлевает его (этап 3). */
+/** Срок жизни сессии: 7 дней от создания или от последнего успешного заказа. */
 export const GUEST_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type EnsuredGuestSession = {
@@ -42,5 +42,39 @@ export class GuestSessionService {
       data: { tokenHash: hashGuestToken(newToken), createdAt: now, expiresAt },
     });
     return { token: newToken, expiresAt, created: true };
+  }
+
+  /**
+   * Действующая сессия внутри транзакции, с блокировкой строки (SELECT … FOR UPDATE) до конца
+   * транзакции. Запросы одной сессии так выполняются по очереди: проверки идемпотентности и лимита
+   * заказов видят результат предыдущего запроса. Просроченная сессия — null (блокировка всё равно
+   * снимется при откате транзакции).
+   */
+  async lockActive(
+    tx: Prisma.TransactionClient,
+    token: string,
+    now: Date,
+  ): Promise<GuestSession | null> {
+    if (!isWellFormedGuestToken(token)) return null;
+    const tokenHash = hashGuestToken(token);
+    // Prisma не умеет FOR UPDATE; параметр передаётся отдельно, не подставляется в текст SQL
+    const locked = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "GuestSession" WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const session = await tx.guestSession.findUnique({ where: { tokenHash } });
+    return session && session.expiresAt > now ? session : null;
+  }
+
+  /** Продлевает сессию после успешного заказа (вызывается в той же транзакции). Срок не сокращается. */
+  async extend(
+    tx: Prisma.TransactionClient,
+    session: Pick<GuestSession, 'id' | 'expiresAt'>,
+    now: Date,
+  ): Promise<Date> {
+    const expiresAt = new Date(
+      Math.max(session.expiresAt.getTime(), now.getTime() + GUEST_SESSION_TTL_MS),
+    );
+    await tx.guestSession.update({ where: { id: session.id }, data: { expiresAt } });
+    return expiresAt;
   }
 }

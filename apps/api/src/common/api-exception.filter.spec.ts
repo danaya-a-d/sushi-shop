@@ -35,6 +35,16 @@ describe('toApiErrorBody', () => {
     expect(body).toEqual({ statusCode: 422, code: 'LIMIT', message: 'Too much' });
   });
 
+  it('Retry-After и причина ошибки в тело ответа не попадают', () => {
+    const body = toApiErrorBody(
+      new ApiException(HttpStatus.SERVICE_UNAVAILABLE, 'SERVICE_UNAVAILABLE', 'Retry later', {
+        retryAfterSeconds: 1,
+        cause: new Error('lock timeout on row with +77011234567'),
+      }),
+    );
+    expect(body).toEqual({ statusCode: 503, code: 'SERVICE_UNAVAILABLE', message: 'Retry later' });
+  });
+
   it('стандартные исключения NestJS: код по статусу, сообщение сохраняется', () => {
     expect(toApiErrorBody(new BadRequestException('Invalid cursor'))).toEqual({
       statusCode: 400,
