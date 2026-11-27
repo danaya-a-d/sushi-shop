@@ -6,6 +6,7 @@ import {
   type PaymentMethodCode,
 } from '../checkout/checkout-options.js';
 import type { PaymentMethod } from '../generated/prisma/enums.js';
+import { parseUuid } from './order-access.js';
 
 /**
  * Контракт тела POST /orders (см. docs/orders-architecture.md).
@@ -179,8 +180,6 @@ export const createOrderSchema = z
     }),
   );
 
-const idempotencyKeySchema = z.uuid();
-
 export type IdempotencyKeyResult =
   | { ok: true; key: string }
   | { ok: false; reason: 'missing' | 'invalid' };
@@ -188,8 +187,6 @@ export type IdempotencyKeyResult =
 /** Idempotency-Key: UUID, приводится к нижнему регистру (в БД он хранится как uuid). */
 export function parseIdempotencyKey(value: string | undefined): IdempotencyKeyResult {
   if (value === undefined || value.trim() === '') return { ok: false, reason: 'missing' };
-  const parsed = idempotencyKeySchema.safeParse(value.trim());
-  return parsed.success
-    ? { ok: true, key: parsed.data.toLowerCase() }
-    : { ok: false, reason: 'invalid' };
+  const key = parseUuid(value);
+  return key === null ? { ok: false, reason: 'invalid' } : { ok: true, key };
 }

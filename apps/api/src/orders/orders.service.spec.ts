@@ -103,3 +103,35 @@ describe('OrdersService.create: ошибки транзакции', () => {
     await expect(service.create(command)).rejects.toBe(error);
   });
 });
+
+describe('OrdersService.findForGuest', () => {
+  function setupRead(activeSession: typeof session | null) {
+    const findFirst = vi.fn().mockResolvedValue(null);
+    const prisma = { client: { order: { findFirst } } } as unknown as PrismaService;
+    const guestSessions = {
+      findActive: vi.fn().mockResolvedValue(activeSession),
+    } as unknown as GuestSessionService;
+    return { service: new OrdersService(prisma, guestSessions), findFirst };
+  }
+
+  it('владелец проверяется в самом запросе: id заказа И фильтр сессии', async () => {
+    const { service, findFirst } = setupRead(session);
+    await service.findForGuest('order-1', 'token', now);
+    expect(findFirst).toHaveBeenCalledTimes(1);
+    expect(findFirst.mock.calls[0][0].where).toEqual({
+      AND: [{ id: 'order-1' }, { guestSessionId: session.id }],
+    });
+  });
+
+  it('нет действующей сессии — null без запроса к заказам', async () => {
+    const { service, findFirst } = setupRead(null);
+    await expect(service.findForGuest('order-1', 'token', now)).resolves.toBeNull();
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('сессия без id (ошибка данных) — отказ, а не запрос без фильтра владельца', async () => {
+    const { service, findFirst } = setupRead({ ...session, id: '' });
+    await expect(service.findForGuest('order-1', 'token', now)).rejects.toThrow(/requires an owner/);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+});

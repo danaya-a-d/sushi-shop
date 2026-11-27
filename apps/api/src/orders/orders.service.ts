@@ -5,6 +5,7 @@ import { type GuestSession, Prisma } from '../generated/prisma/client.js';
 import { GuestSessionService } from '../guest-session/guest-session.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { CreateOrderInput } from './create-order.schema.js';
+import { type OrderViewer, ownedBy } from './order-access.js';
 import { orderErrors } from './order-errors.js';
 import { priceOrder } from './order-pricing.js';
 import { type OrderWithItems, orderWithItemsInclude } from './order.mapper.js';
@@ -81,6 +82,29 @@ export class OrdersService {
       if (isTransientDatabaseError(error)) throw orderErrors.temporarilyUnavailable(error);
       throw error;
     }
+  }
+
+  /**
+   * Заказ, принадлежащий владельцу действующей гостевой сессии, или null (заказа нет, он чужой,
+   * cookie нет или сессия истекла — причина наружу не различается). Чтение срок сессии не продлевает;
+   * при истечении сессии заказ в БД остаётся, просто перестаёт быть доступен по этой cookie.
+   */
+  async findForGuest(
+    orderId: string,
+    guestToken: string | undefined,
+    now: Date,
+  ): Promise<OrderWithItems | null> {
+    const session = await this.guestSessions.findActive(guestToken, now);
+    if (!session) return null;
+    return this.findForViewer(orderId, { guestSessionId: session.id });
+  }
+
+  /** Владелец проверяется в самом запросе: чужой заказ не загружается вовсе. */
+  private findForViewer(orderId: string, viewer: OrderViewer): Promise<OrderWithItems | null> {
+    return this.prisma.client.order.findFirst({
+      where: { AND: [{ id: orderId }, ownedBy(viewer)] },
+      include: orderWithItemsInclude,
+    });
   }
 
   private async createInTransaction(

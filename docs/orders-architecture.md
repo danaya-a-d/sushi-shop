@@ -76,8 +76,9 @@ Response `201`, `Cache-Control: no-store`, `Set-Cookie` with the session cookie:
 }
 ```
 
-A replay returns the same order (its current state) with `Idempotent-Replayed: true`. `productId` becomes `null` if
-the product is later deleted; the item snapshot stays.
+A replay returns the same order (its current state) with `Idempotent-Replayed: true`. Both the first response and
+the replay carry `Location: /api/orders/{id}`, pointing at the same resource. `productId` becomes `null` if the
+product is later deleted; the item snapshot stays.
 
 | Status | `code` | When |
 | --- | --- | --- |
@@ -144,10 +145,29 @@ optional.
 - **Expiry does not delete the row.** An expired session is simply no longer accepted. A session that owns orders
   cannot be deleted (`onDelete: Restrict`). The cleanup and retention policy is decided separately, together with
   orders and accounts.
-- Access check in one place: `canReadOrder(order, viewer)`. Anything else than the owner gets 404, so the existence of
-  an order is not revealed. Knowing an order id is never enough.
-- Future accounts: `viewer` gains `userId` and `role`; `Order.userId` is added together with the `User` model.
-  ADMIN access goes through separate `/admin/*` endpoints.
+- Access check in one place: `ownedBy(viewer)` in `apps/api/src/orders/order-access.ts` returns the owner condition
+  that goes into the Prisma query itself (`WHERE id = … AND guestSessionId = …`), so another owner's order is never
+  loaded. It never returns an empty filter: in Prisma `{ guestSessionId: undefined }` means "no condition", so a missing
+  owner throws (500) instead of querying all orders. The same function will serve the future order history list.
+- Anything else than the owner gets the same 404, so the existence of an order is not revealed. Knowing an order id
+  is never enough.
+- Future accounts: `viewer` gains `userId`, and `ownedBy` returns "guest session OR user". `Order.userId` is added
+  together with the `User` model. A missing guest cookie is then not an error for a signed-in user, which is why it
+  already yields 404, not 401. ADMIN access goes through separate `/admin/*` endpoints with a role check, not through
+  `ownedBy`.
+
+### `GET /orders/:id`
+
+- 200 with the same body as `POST /orders` (`toOrderResponse`).
+- 404 `NOT_FOUND` with one identical body and headers when:
+  - the order does not exist or belongs to someone else;
+  - the id is not a UUID (it never reaches the database);
+  - the cookie is missing, malformed or unknown;
+  - the owning session has expired. The order stays in the database; it is just no longer available with that
+    cookie.
+- `Cache-Control: no-store` on every response of this route: 200, every 404 and 5xx. It is set before any check; the
+  exception filter keeps response headers.
+- Reading does not set a cookie and does not extend the session.
 - **Linking guest orders to an account is not automatic.** A shared guest cookie alone is not enough to assign orders
   to an account: the future flow must show the orders and require an explicit, verified confirmation from the user.
   Nothing is implemented for this now.
@@ -244,7 +264,7 @@ later.
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
 | 2 | Migration, guest session, origin check | done (Preview verified) |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | implemented locally; Preview checks pending |
-| 4 | `GET /orders/:id`, access check | — |
+| 4 | `GET /orders/:id`, access check | implemented locally; Preview checks pending |
 | 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |
 | 6b | Frontend: order submission, retries, order result page | — |

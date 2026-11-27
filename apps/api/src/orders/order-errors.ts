@@ -25,6 +25,12 @@ export const orderErrors = {
       'A valid guest session is required, call POST /guest-session first',
     ),
 
+  /**
+   * Заказа нет, он чужой или читатель без действующей сессии: ответ одинаковый,
+   * чтобы по нему нельзя было узнать, существует ли заказ
+   */
+  orderNotFound: () => new ApiException(HttpStatus.NOT_FOUND, 'NOT_FOUND', 'Order not found'),
+
   /** Ключ уже занят заказом с другим содержимым или другого владельца; о том заказе ничего не сообщается */
   idempotencyKeyReused: () =>
     new ApiException(
