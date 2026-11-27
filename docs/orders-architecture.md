@@ -220,9 +220,9 @@ order data.
 
 Two layers, no Redis:
 
-1. **Vercel WAF** (Hobby plan: one rate limit rule per project, fixed window 10 s – 10 min, keyed by IP, counters per
-   region): `POST` to `/api/orders` or `/api/guest-session`, about 20 requests per 60 s per IP, action 429.
-   WAF 429 responses do not use our error format (see above).
+1. **Vercel WAF**: `POST` to `/api/orders` or `/api/guest-session`, 40 requests per 10 minutes per IP, action 429.
+   The exact rule, the reasoning and the test procedure are in "Platform protection: Vercel WAF" below. WAF 429
+   responses do not use our error format (see above).
 2. **Per guest session in the database: strict, not approximate.** Order creation runs in a transaction that first
    locks the guest session row (`SELECT … FOR UPDATE`). Within that lock it checks the idempotency key, then counts the
    session's orders in the last 10 minutes and rejects with 429 above 5. Requests of one session are serialized, so
@@ -235,6 +235,118 @@ The per-session limit does not stop an attacker who creates many sessions; that 
 deployments or how they interact with Deployment Protection. This must be verified on a real Preview deployment, not
 assumed; until then the WAF rule is only considered verified for Production.
 
+## Platform protection: Vercel WAF
+
+### Hobby plan limits
+
+From the Vercel documentation (rate limiting, custom rules and WAF pages, updated August–September 2026):
+
+| Item | Hobby |
+| --- | --- |
+| Rate limit rules | 1 per project, counted within at most 3 custom rules |
+| Window | 10 s – 10 min, fixed window only |
+| Keys | IP or JA4 (headers are Enterprise only) |
+| Included | 1,000,000 allowed requests |
+| Follow-up actions | 429 (default), Log, Deny (403), Challenge |
+| Counters | per region: traffic from several regions can exceed the configured limit |
+| Changes | take effect globally within about 300 ms, no redeploy; rollback through the Audit Log ("Restore") |
+
+The rate limit rule cannot be defined in `vercel.json` (it supports only `deny` and `challenge`). It lives in the
+project firewall settings, so this section is its source of truth: any change is made here first.
+
+### The rule
+
+```json
+{
+  "name": "Rate limit order and guest session creation",
+  "description": "POST /api/orders and POST /api/guest-session: 40 requests per 10 minutes per IP",
+  "active": true,
+  "conditionGroup": [
+    {
+      "conditions": [
+        { "type": "method", "op": "eq", "value": "POST" },
+        { "type": "path", "op": "pre", "value": "/api/orders" }
+      ]
+    },
+    {
+      "conditions": [
+        { "type": "method", "op": "eq", "value": "POST" },
+        { "type": "path", "op": "pre", "value": "/api/guest-session" }
+      ]
+    }
+  ],
+  "action": {
+    "mitigate": {
+      "action": "rate_limit",
+      "rateLimit": { "algo": "fixed_window", "window": 600, "limit": 40, "keys": ["ip"], "action": "log" },
+      "redirect": null,
+      "actionDuration": null
+    }
+  }
+}
+```
+
+- **Grouping.** Conditions inside a group are combined with AND, groups with OR. The rule is
+  `(POST AND /api/orders…) OR (POST AND /api/guest-session…)`, so `POST` is repeated in both groups.
+  - A `GET` never matches. Neither does any other path: the catalog, `/checkout/options` and `GET /orders/:id` stay
+    outside the limit.
+  - Both groups share one counter per IP.
+- **Prefix, not equality** (`pre`). The prefix also covers `/api/orders/` and future order mutations such as
+  `POST /api/orders/:id/…`. Nothing else starts with these prefixes.
+- **Path variants.** Express routes case-insensitively and accepts a trailing slash by default. Checked locally:
+  - `/api/Orders`, `/API/orders`, `/api/ORDERS` and `/api/orders/` all reach the order handler;
+  - `/api//orders`, `/api/%6Frders` and `/api/orders;x` get 404.
+
+  The WAF rule configuration page states that "All operators are case insensitive", and the prefix covers the
+  trailing slash, so these variants are expected to match the rule. This is confirmed in Log mode (see the test
+  procedure) rather than assumed. The documentation does not describe how Request Path is normalized (encoding,
+  double slashes). Express routing is not changed; that is reconsidered only if Log mode shows a variant that reaches
+  a handler without matching.
+- **Environment condition.** The WAF also offers an Environment parameter (Preview or Production). The rule does not
+  use it, so it applies wherever the WAF applies; its existence suggests that rules can match Preview traffic, which
+  the test confirms.
+- **Limit: 40 per 10 minutes.**
+  - One checkout takes 2–4 requests: the session, the order, a possible retry after `CART_CHANGED`.
+  - Five orders in a row (the per-session limit) fit in about 20 requests, which leaves room for users behind a
+    shared IP (mobile carriers, offices).
+  - The long-run ceiling is 40 requests per IP per 10 minutes. A fixed window allows a burst of up to 80 around a
+    window boundary; Hobby has no other algorithm.
+- **Key: IP, not JA4.** JA4 fingerprints the TLS client and is the same for everyone using the same browser build,
+  so it would turn the limit into a shared one.
+- **Action: 429**, not Challenge (made for pages; it breaks `fetch`) and not Deny (403 is indistinguishable from
+  `FORBIDDEN_ORIGIN`). The rule starts with the follow-up action `log`, which is switched to `rate_limit` (429) after
+  testing.
+- **Mutations come from the browser only.** Server-side requests from Next.js arrive from Vercel's addresses, so
+  routing `POST /api/orders` or `/api/guest-session` through the Next.js server would put all customers under one
+  counter. The frontend calls these endpoints from the browser.
+- **Relation to the per-session limit.** The layers complement each other:
+  - WAF runs before the function and limits mass session creation per IP;
+  - the database limit stays exact and independent of regions;
+  - a retry with the same `Idempotency-Key` after a WAF 429 is safe.
+
+### Safe test procedure
+
+Test requests that match the rule but write nothing: `POST /api/orders` without the guest cookie. It is rejected
+with 401 before the transaction. The current Production code has no such route and answers 404.
+
+1. **Precondition:** the Preview deployment runs the current branch; the SSL and concurrency checks below are done.
+2. **Log mode.** Publish the rule with `rateLimit.action = "log"`; nothing is blocked. On Preview (through a share
+   link), send 45 test requests within about a minute. Include the path variants `/api/Orders`, `/api/ORDERS` and
+   `/api/orders/`, which also get 401 without the cookie. Then check the Firewall traffic view:
+   - whether the rule matched for the Preview host at all;
+   - whether the path variants were counted;
+   - whether a few requests without the share link (stopped by Deployment Protection) are counted;
+   - that non-matching requests (`GET /api/products`, `GET /api/orders/:id`) are not.
+3. **429.** Switch the follow-up action to `rate_limit`. Repeat on Preview and expect 40 × 401, then 429:
+   - record the actual WAF 429 body and headers;
+   - confirm that a `POST /api/guest-session` from the same IP is also limited (shared counter);
+   - confirm that GET routes stay available.
+4. **Production** only if Preview turns out not to be covered, and only with separate approval. Use the same small
+   series (404 on the current code, no writes), first in Log mode.
+5. **After a test** the tester's IP stays limited on these two paths until the window ends (up to 10 minutes).
+6. **Rollback:** disable the rule, or restore the previous version through the Firewall Audit Log; this takes
+   effect within seconds.
+
 ## Databases and environments
 
 - Integration tests and migration checks use the isolated local `*_test` database.
@@ -244,6 +356,85 @@ assumed; until then the WAF rule is only considered verified for Production.
   database.
 - Migrations are applied to Neon only by the project owner, before deploying code that depends on them. Migrations
   are additive, so old code keeps working with the new schema.
+
+### Connection strings
+
+| Use | Host | Why |
+| --- | --- | --- |
+| Application (Vercel, Production and Preview) | Neon **pooled** host (`…-pooler…`) | Fluid Compute can run several instances, each with its own `pg` pool (up to 10 connections); the pooler (PgBouncer, transaction mode) accepts thousands of clients, direct connections are limited |
+| Migrations (`prisma migrate deploy`) | Neon **direct** host | migrations use advisory locks, which are not reliable through transaction pooling |
+
+**The application works in transaction pooling:**
+- an interactive Prisma transaction holds one connection until it ends;
+- `set_config(…, true)` (`lock_timeout`, `statement_timeout`) is local to the transaction;
+- `SELECT … FOR UPDATE` works inside the transaction;
+- parameterized `pg` queries use unnamed prepared statements.
+
+Concurrency on the real pooled Preview connection is verified separately (see "Pending verification").
+
+**TLS: `sslmode=verify-full`.**
+- `pg` 8 (`pg-connection-string` 2.14) treats `sslmode=require` as `verify-full` and warns that `pg` 9 will switch
+  to the weaker libpq meaning (encryption without certificate verification).
+- The connection strings set `sslmode=verify-full` explicitly, so a driver upgrade cannot silently weaken TLS.
+- Neon certificates are issued by a public CA, so the default Node.js trust store is enough. No code change.
+
+**`channel_binding=require` has no effect with node-postgres.**
+- `pg-connection-string` 2.14.1 does not read this parameter, and `pg` 8.23.1 enables SCRAM-SHA-256-PLUS only
+  through the client option `enableChannelBinding`. Connections use SCRAM-SHA-256 inside verified TLS.
+- Channel binding would add protection only if certificate verification were bypassed, which `verify-full`
+  prevents, so it is not enabled. Its support through the Neon pooler is unverified.
+- The parameter can stay in the string (`psql` honours it), but it does not mean it is enforced by the application.
+
+**Known state (values are sensitive and not readable through the API):**
+- `DATABASE_URL` has two records: Production only, and Preview only.
+- **Preview** uses the pooled host: the string with `-pooler` was set in Vercel when the Neon `preview` branch was
+  created.
+  - The direct string, taken from Neon Connect with pooling switched off, is used only for migrations. The Vercel
+    value was not changed.
+  - Pooling is therefore not set up again. The stored secret has not been read back; the pooled concurrency test is
+    the practical check.
+- **Production** stays on its current string until the merge (see the runbook below).
+- Channel binding is not added to the code.
+
+### Pending verification (stage 5, Preview only)
+
+1. Preview `DATABASE_URL` with `sslmode=verify-full` (Preview first, Production only at the merge); a new Preview
+   deployment has no `pg` SSL warning and the API works.
+2. Concurrency through the pooled Preview connection:
+   - 10 parallel orders of one session give exactly 5 × 201 and 5 × 429;
+   - parallel requests with one key create one order;
+   - no 503 from `lock_timeout`;
+   - creates at most 6 test orders in Neon Preview.
+
+### Production rollout runbook (deferred until the merge into `main`, after the frontend checkout)
+
+Performed by the owner, in this order:
+
+1. **Freeze:** no other deployments to `main` until step 9.
+2. **Recovery point:** create a Neon branch `pre-orders-migration` from Production.
+   - It is a copy of the data at that moment, not an automatic rollback.
+   - Restoring from it discards every write made after it (catalog edits, sessions, orders). So the time between
+     this step and the merge is kept short.
+   - After the new code has accepted real orders, a fix-forward migration is preferred to a restore.
+3. **Before the migration**, with the direct Production string (`sslmode=verify-full`, set only for the command, never
+   written to `.env`):
+   - `prisma migrate status` shows exactly one pending migration, `20261124000000_orders_guest_sessions`;
+   - `SELECT count(*) FROM "Order"` is 0. The migration itself also aborts, without changes, if orders exist.
+4. **Apply:** `pnpm --filter api db:deploy` with the same direct string.
+5. **After the migration:**
+   - `prisma migrate status` reports the schema as up to date;
+   - the current Production deployment still serves the catalog. The migration is additive and the old code does
+     not write orders.
+6. **If the migration fails:** do not delete data. Inspect the failed migration, then fix it and mark it with
+   `prisma migrate resolve`, or restore from step 2 (nothing has been written by the new code yet).
+7. **Production `DATABASE_URL`:** the pooled host with `sslmode=verify-full`. It applies to new deployments only; the
+   format has already been verified on Preview.
+8. **Merge** into `main` through a PR, then the Production deployment.
+9. **Production checks:**
+   - catalog, `/checkout/options` (including the CDN `s-maxage` hit), `POST /api/guest-session`;
+   - the WAF rule on the production domain;
+   - whether to create a test order in the production database is decided at that point.
+10. **Cleanup:** delete `pre-orders-migration` after a period of stable operation.
 
 ### Migration status
 
@@ -265,7 +456,7 @@ later.
 | 2 | Migration, guest session, origin check | done (Preview verified) |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
-| 5 | Infrastructure with the owner: Neon branch for Preview, Neon migration, WAF rule, Preview checks | — |
+| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), Preview checks; Production rollout runbook | preparation documented; Preview checks pending |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |
 | 6b | Frontend: order submission, retries, order result page | — |
 | 7 | Documentation | — |
