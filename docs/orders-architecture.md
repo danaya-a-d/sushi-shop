@@ -106,10 +106,22 @@ product is later deleted; the item snapshot stays.
 7. extend the session to 7 days from now.
 
 **Time limits.** No request waits indefinitely:
-- waiting for the session lock: `lock_timeout` 3 s, so one session's requests queue for at most this long;
-- one statement: `statement_timeout` 5 s;
+- one lock acquisition attempt: `lock_timeout` 3 s;
+- one statement, including all its lock waits: `statement_timeout` 5 s;
 - waiting for a connection to start the transaction: 5 s;
 - the whole transaction: 10 s.
+
+**What bounds the wait in the session queue.** Postgres applies `lock_timeout` to each lock acquisition attempt
+separately. With several requests of one session queued on the same row, a waiter usually starts a new attempt each
+time the lock changes hands, so its `lock_timeout` restarts. The total wait is therefore bounded by
+`statement_timeout` (SQLSTATE `57014`), not by `lock_timeout` (`55P03`). `lock_timeout` fires only when one holder
+keeps the lock for more than 3 s.
+- Checked locally: with holders keeping the lock for 2 s, a waiter that advanced through the queue waited 4.1 s
+  without an error, while a waiter stuck behind one lock got `55P03` after 3 s.
+- Both errors give 503 with `Retry-After: 1`, and the transaction is rolled back.
+- With the functions next to the database (see "Function region"), a full create transaction takes tens of
+  milliseconds, so 10 parallel requests of one session finish well within the limits. The queue itself is not
+  optimized: serializing one session's requests is intended, and the timeouts are not raised.
 
 On a timeout, a deadlock or a lost connection the transaction is rolled back and the client gets 503. Retrying with
 the same key is safe:
@@ -329,7 +341,8 @@ project firewall settings, so this section is its source of truth: any change is
 Test requests that match the rule but write nothing: `POST /api/orders` without the guest cookie. It is rejected
 with 401 before the transaction. The current Production code has no such route and answers 404.
 
-1. **Precondition:** the Preview deployment runs the current branch; the SSL and concurrency checks below are done.
+1. **Precondition:** the Preview deployment runs the current branch; the SSL, region and concurrency checks are done
+   (see "Preview verification").
 2. **Log mode.** Publish the rule with `rateLimit.action = "log"`; nothing is blocked. On Preview (through a share
    link), send 45 test requests within about a minute. Include the path variants `/api/Orders`, `/api/ORDERS` and
    `/api/orders/`, which also get 401 without the cookie. Then check the Firewall traffic view:
@@ -370,7 +383,7 @@ with 401 before the transaction. The current Production code has no such route a
 - `SELECT … FOR UPDATE` works inside the transaction;
 - parameterized `pg` queries use unnamed prepared statements.
 
-Concurrency on the real pooled Preview connection is verified separately (see "Pending verification").
+Concurrency on the real pooled Preview connection is verified (see "Preview verification").
 
 **TLS: `sslmode=verify-full`.**
 - `pg` 8 (`pg-connection-string` 2.14) treats `sslmode=require` as `verify-full` and warns that `pg` 9 will switch
@@ -393,18 +406,52 @@ Concurrency on the real pooled Preview connection is verified separately (see "P
     value was not changed.
   - Pooling is therefore not set up again. The stored secret has not been read back; the pooled concurrency test is
     the practical check.
+- **Preview** uses `sslmode=verify-full` since 2026-11-27 (see "Preview verification").
 - **Production** stays on its current string until the merge (see the runbook below).
 - Channel binding is not added to the code.
 
-### Pending verification (stage 5, Preview only)
+### Function region
 
-1. Preview `DATABASE_URL` with `sslmode=verify-full` (Preview first, Production only at the merge); a new Preview
-   deployment has no `pg` SSL warning and the API works.
-2. Concurrency through the pooled Preview connection:
-   - 10 parallel orders of one session give exactly 5 × 201 and 5 × 429;
-   - parallel requests with one key create one order;
-   - no 503 from `lock_timeout`;
-   - creates at most 6 test orders in Neon Preview.
+Neon runs in AWS eu-central-1 (Frankfurt). Vercel Functions run in `iad1` (Washington, D.C.) unless a region is
+configured, so every query crossed the Atlantic.
+- `vercel.json` sets `"regions": ["fra1"]`, the project-level default for all functions (`api` and `web`).
+- The Function Region in the Project Settings is not changed. `vercel.json` is read from the commit being deployed,
+  so only deployments built from this branch run in `fra1`.
+- **Production stays in `iad1` until the merge into `main`**, and gets `fra1` with the first Production deployment
+  after it (see the runbook).
+- The rollback is a revert of this line.
+
+### Preview verification (stage 5, 2026-11-27)
+
+1. **`sslmode=verify-full`.** The owner set it on the Preview `DATABASE_URL`, pooled host kept. Deployment
+   `dpl_DLdbEjPStUHaaN8X6Zjiyve9drci` (`aaa479c`): `GET /api/products` and `/api/checkout/options` answer 200,
+   `POST /api/guest-session` answers 204. The runtime logs have no `pg` SSL warning and no TLS errors.
+2. **Concurrency in `iad1`** (same deployment), through the pooled Preview connection:
+   - one key, 10 parallel requests: 1 × 201 created and 9 × 201 replays, one order;
+   - 10 keys in one session: 5 × 201, 2 × 429 and **3 × 503**.
+   - The 503 responses were `57014` (`statement_timeout`) on `SELECT … FOR UPDATE`. Each create transaction held the
+     session lock for about 1 s: the creates completed about 1 s apart, and one short query took about 300 ms.
+     Through the queue the total wait passed 5 s (see "What bounds the wait in the session queue").
+   - The invariants still held: exactly 5 orders, no duplicates, and the 503 responses created nothing.
+3. **Region.** The API ran in `iad1`: deployment data `regions: ["iad1"]`, `region=iad1` in the logs,
+   `x-vercel-id: fra1:iad1`. After `"regions": ["fra1"]`, deployment `dpl_GLuJ8BF9wUbwJ8jYYvy8cGPZK5oB` (`74ccabf`)
+   shows `regions: ["fra1"]`, `region=fra1` and `x-vercel-id: fra1::fra1`. The main endpoints and the home page
+   answer 200, `POST /api/guest-session` answers 204, and there are no errors or warnings in the logs.
+4. **Latency**, median of 5 requests measured from the client:
+
+   | Request | `iad1` | `fra1` |
+   | --- | --- | --- |
+   | `GET /api/checkout/options` (no database) | 89 ms | 110 ms |
+   | `GET /api/products/:slug` (one query) | 404 ms | 125 ms |
+   | `GET /api/products` | 401 ms | 141 ms |
+
+5. **Concurrency in `fra1`:**
+   - one key: 1 × 201 created and 9 × 201 replays with one id and one `Location`, 0.26–0.51 s;
+   - 10 keys in one session: **5 × 201 and 5 × 429** (`Retry-After: 600`), no 503, 0.18–0.92 s;
+   - the order numbers are consecutive, there are no duplicates, 500 or 503 responses, or client timeouts;
+   - the owner reads every order (200, `no-store`); another session gets 404.
+6. **Test data in Neon Preview:** 12 orders from the two concurrency runs (#3–#14), plus orders #1 and #2 from
+   the stage 3 and 4 smoke tests. The test guest sessions expire on their own and are not deleted.
 
 ### Production rollout runbook (deferred until the merge into `main`, after the frontend checkout)
 
@@ -429,8 +476,10 @@ Performed by the owner, in this order:
    `prisma migrate resolve`, or restore from step 2 (nothing has been written by the new code yet).
 7. **Production `DATABASE_URL`:** the pooled host with `sslmode=verify-full`. It applies to new deployments only; the
    format has already been verified on Preview.
-8. **Merge** into `main` through a PR, then the Production deployment.
+8. **Merge** into `main` through a PR, then the Production deployment. It brings `"regions": ["fra1"]` from
+   `vercel.json`: Production moves from `iad1` to `fra1` at this point, not earlier.
 9. **Production checks:**
+   - the deployment data show `regions: ["fra1"]`, and the runtime logs show `region=fra1`;
    - catalog, `/checkout/options` (including the CDN `s-maxage` hit), `POST /api/guest-session`;
    - the WAF rule on the production domain;
    - whether to create a test order in the production database is decided at that point.
@@ -456,7 +505,7 @@ later.
 | 2 | Migration, guest session, origin check | done (Preview verified) |
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
-| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), Preview checks; Production rollout runbook | preparation documented; Preview checks pending |
+| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | Preview: `verify-full`, `fra1` and concurrency verified; WAF pending |
 | 6a | Frontend: delivery fees from the API, dev rewrite | — |
 | 6b | Frontend: order submission, retries, order result page | — |
 | 7 | Documentation | — |
