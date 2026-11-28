@@ -561,6 +561,14 @@ later.
 - "Картой на сайте" is a disabled design placeholder ("Скоро") with its own radio group name: it is not a form value
   and never reaches an order. Online payment will arrive as a regular method from the API.
 
+Verified on Preview (commit `31775f5`, Next.js 16.4.6, body-parser 2.4.0): both services build, the install uses the
+lockfile as is; `GET /api/checkout/options` returns the server tariffs (courier 700 ₸); `/`, `/catalog`, `/about`,
+`/checkout` and a product page return 200 and an unknown product returns HTTP 404; the path without `/api` is not
+routed to the API; the checkout client bundle calls the relative `/api/checkout/options` and contains no fee
+constants, `NEXT_PUBLIC_API_URL` or local API address; no runtime errors or warnings. No orders were created in the
+Preview database. The interactive checkout UI (tariff and total, states, layouts) was checked manually against the
+local stack.
+
 ## Stages
 
 | # | Stage | Status |
@@ -570,6 +578,6 @@ later.
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
 | 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
-| 6a | Frontend: delivery fees from the API, dev rewrite | done locally (see "Frontend: checkout options"); Preview check pending |
+| 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
 | 6b | Frontend: order submission, retries, order result page | — |
 | 7 | Documentation | — |
