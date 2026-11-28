@@ -30,8 +30,8 @@ import { OrdersService } from './orders.service.js';
 export const IDEMPOTENT_REPLAYED_HEADER = 'Idempotent-Replayed';
 
 /**
- * Адрес созданного заказа для Location: путь текущего запроса (с префиксом /api на Vercel,
- * без него локально) плюс id. Query-строка не переносится.
+ * Адрес созданного заказа для Location: путь текущего запроса (/api/orders на Vercel и локально,
+ * где rewrite Next.js не меняет путь) плюс id. Query-строка не переносится.
  */
 export function orderLocation(request: Request, orderId: string): string {
   const collectionPath = request.originalUrl.split('?')[0].replace(/\/+$/, '');

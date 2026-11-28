@@ -1,14 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  type CheckoutFormValues,
+  type CheckoutFormInput,
   checkoutDefaultValues,
   checkoutSchema,
-  deliveryOptions,
-  getDeliveryFee,
-  paymentOptions,
 } from "./checkout-schema";
+import { paymentMethodCodes } from "./checkout-options";
 
-const validCourier: CheckoutFormValues = {
+const validCourier: CheckoutFormInput = {
   ...checkoutDefaultValues,
   name: "Иван Петров",
   phone: "+380 50 123 45 67",
@@ -17,7 +15,7 @@ const validCourier: CheckoutFormValues = {
   house: "25",
 };
 
-const validPickup: CheckoutFormValues = {
+const validPickup: CheckoutFormInput = {
   ...checkoutDefaultValues,
   name: "Ivan Petrov",
   phone: "0501234567",
@@ -261,13 +259,13 @@ describe("checkoutSchema: скрытый адрес при самовывозе"
 });
 
 describe("checkoutSchema: оплата", () => {
-  it.each(paymentOptions.map((option) => option.value))("принимает «%s»", (payment) => {
+  it.each(paymentMethodCodes)("принимает «%s»", (payment) => {
     expect(checkoutSchema.safeParse({ ...validCourier, payment }).success).toBe(true);
   });
 
   it("«Картой на сайте» недоступна", () => {
-    expect(errorsOf({ ...validCourier, payment: "card_online" }).payment).toBeDefined();
-    expect(paymentOptions.some((option) => option.value === ("card_online" as string))).toBe(false);
+    expect(errorsOf({ ...validCourier, payment: "card_online" }).payment).toEqual(["Выберите способ оплаты"]);
+    expect(paymentMethodCodes).not.toContain("card_online");
   });
 
   it("пустое и неизвестное значение отклоняются", () => {
@@ -276,13 +274,14 @@ describe("checkoutSchema: оплата", () => {
   });
 });
 
-describe("стоимость доставки", () => {
-  it("самовывоз бесплатный, курьер стоит 700 ₸", () => {
-    expect(getDeliveryFee("pickup")).toBe(0);
-    expect(getDeliveryFee("courier")).toBe(700);
+describe("checkoutSchema: способ доставки", () => {
+  it("не выбран (пустая строка) или неизвестен — понятная ошибка", () => {
+    expect(errorsOf({ ...validPickup, delivery: "" }).delivery).toEqual(["Выберите способ доставки"]);
+    expect(errorsOf({ ...validPickup, delivery: "drone" }).delivery).toEqual(["Выберите способ доставки"]);
   });
 
-  it("доступны только два способа доставки", () => {
-    expect(deliveryOptions.map((option) => option.value)).toEqual(["pickup", "courier"]);
+  it("курьер без выбранной оплаты: ошибки адреса всё равно показываются", () => {
+    const errors = errorsOf({ ...checkoutDefaultValues, payment: "" });
+    expect(Object.keys(errors).sort()).toEqual(["house", "name", "payment", "phone", "street"]);
   });
 });

@@ -41,8 +41,11 @@ type CartContextValue = {
   lines: readonly CartLineView[];
   /** Всего единиц товаров */
   count: number;
-  /** Сумма доступных позиций по данным справочника, ₸. Итоговой считается при `totalReliable` */
-  total: number;
+  /**
+   * Сумма доступных позиций по данным справочника в тиынах — единственное значение суммы корзины;
+   * тенге для экрана получаются из него (minorUnitsToMajor). Итоговой считается при `totalReliable`
+   */
+  totalMinorUnits: number;
   totalReliable: boolean;
   /** Есть данные обо всех позициях (возможно, устаревшие на время перепроверки): сумму можно показать, но не считать итоговой */
   totalKnown: boolean;
@@ -198,7 +201,7 @@ export function CartProvider({ children, fetchProducts = fetchProductsByIds }: C
       items: cart.items,
       lines,
       count: getCartCount(cart),
-      total: summary.total,
+      totalMinorUnits: summary.totalMinorUnits,
       totalReliable: summary.totalReliable,
       totalKnown: summary.totalKnown,
       isReady,

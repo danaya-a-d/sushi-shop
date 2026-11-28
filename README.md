@@ -54,8 +54,10 @@ web (server components) ──► api, through a Vercel Service Binding
 
 - Server Components fetch catalog data from the API on the server; Client Components are used only where interactivity
   is needed (cart, filters, checkout form).
-- The browser calls the API on the same origin (`/api`), so no CORS is needed in production. Locally the API runs on
-  a separate port and CORS is limited to the configured frontend origin and `GET`/`HEAD`.
+- The browser always calls the API on the same origin under `/api`, so it needs no CORS. On Vercel `vercel.json`
+  routes `/api/*` to the `api` service; locally a Next.js rewrite (`next.config.ts`, outside Vercel only) proxies
+  `/api/*` to `API_URL` without changing the path, and NestJS runs with `API_PREFIX=/api`. Paths, the guest session
+  cookie (`Path=/api`) and `Location` headers are the same in both environments.
 - The API is read-only for now: `GET /categories`, `GET /products` (cursor pagination), `GET /products/:slug`,
   `GET /products/:slug/related`, `GET /products/by-ids` (cart price check). Responses are validated on the frontend
   with Zod schemas.
@@ -104,9 +106,11 @@ pnpm install
 
 Copy the env examples (no secrets are committed):
 
-- root `.env.example` → `.env` (database, API, `WEB_ORIGINS` — the frontend origin allowed by CORS);
-- `apps/web/.env.example` → `apps/web/.env.local` (`API_URL` for server requests, `NEXT_PUBLIC_API_URL` for the
-  browser; the public one ends up in the client bundle, so never put secrets in it).
+- root `.env.example` → `.env` (database; API: `WEB_ORIGINS` — the frontend origin allowed to send mutating
+  requests, `API_PREFIX=/api`);
+- `apps/web/.env.example` → `apps/web/.env.local` (`API_URL` — the API address for server requests and the `/api`
+  rewrite, `API_PREFIX=/api`). Nothing API-related is baked into the client bundle: the browser uses the relative
+  `/api`.
 
 Start PostgreSQL, apply migrations, seed the catalog and run both apps:
 
@@ -145,8 +149,9 @@ constraints) are described in `apps/api/prisma/schema.prisma`.
 
 The site is **one Vercel project with two services** (see [`vercel.json`](vercel.json)): `web` (`apps/web`, Next.js)
 and `api` (`apps/api`, NestJS), sharing one public domain. Vercel Services does not strip the `/api` prefix, so on
-Vercel the API serves its routes under `/api` (`API_PREFIX=/api`); locally nothing changes and it serves `/products`
-on `http://localhost:3001`.
+Vercel the API serves its routes under `/api` (`API_PREFIX=/api`). Locally it uses the same prefix
+(`http://localhost:3001/api/products`) and the browser reaches it through the Next.js rewrite, so the public paths
+match.
 
 Notes from running NestJS on Vercel Services:
 
@@ -162,8 +167,11 @@ Notes from running NestJS on Vercel Services:
 | --- | --- | --- |
 | `DATABASE_URL` | Neon connection string with `sslmode=require` (the *pooled* host is recommended for serverless) | `api`; also needed at build time for `prisma generate` |
 | `API_PREFIX` | `/api` | `api` (route prefix) and `web` (server requests) |
-| `NEXT_PUBLIC_API_URL` | `/api` | `web` browser code (same origin, no CORS); baked in at build time |
 | `ENABLE_EXPERIMENTAL_COREPACK` | `1` | build (uses the pinned `pnpm@12.11.2`) |
+
+`NEXT_PUBLIC_API_URL` is no longer read: browser code always uses the relative `/api`, because the guest session
+cookie is bound to `Path=/api` and another address would silently break it. The variable can be removed from the
+project settings.
 
 `API_URL` is provided by the **Service Binding** declared in `vercel.json` (do not set it by hand). It exists only at
 runtime, so product pages that cannot be pre-rendered at build time are rendered on the first request and then cached.

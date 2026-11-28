@@ -5,7 +5,8 @@ records the decisions so that later stages follow them. Status per stage is at t
 
 ## Endpoints
 
-All paths are served under `/api` on Vercel (`API_PREFIX`); locally the API serves them without a prefix.
+All paths are served under `/api` (`API_PREFIX=/api`), on Vercel and locally. Locally the browser reaches them through
+the Next.js rewrite of `/api/*` to `API_URL`, which keeps the path, so cookies and `Location` match Vercel.
 
 | Method and path | Purpose | Responses |
 | --- | --- | --- |
@@ -538,6 +539,28 @@ Performed by the owner, in this order:
 rules (admin stage) and a `Payment` table for online payments confirmed by provider webhooks (payment stage) are added
 later.
 
+## Frontend: checkout options (stage 6a)
+
+- The checkout form loads `GET /api/checkout/options` in the browser (`useCheckoutOptions`, `cache: "no-store"`),
+  in parallel with the cart price check. The frontend has no fee, currency or limit constants and no fallback tariff.
+  It only keeps labels per code (`apps/web/lib/checkout-options.ts`); a code without a label is dropped and never
+  selected, by default or otherwise.
+- The response is validated with Zod (`currency` must be `KZT`, fees are non-negative integers). An unexpected
+  response is an error, like a network failure, a 429 or a 503: the form shows a message with "Повторить" and the
+  order cannot be submitted. There is no automatic retry, so a failing API does not cause a request loop. A newer
+  request or unmounting aborts the previous one, so a late response is never applied.
+- The total is computed on every render in integer tiyn: `cart.totalMinorUnits + fee of the selected method`
+  (`computeCheckoutTotal`). The cart keeps one sum (`totalMinorUnits`); tenge for display are derived from it.
+  Stage 6b sends the same value as `expectedTotalMinorUnits`.
+- Submitting is possible only when the cart is verified, the options came from the latest request, the selected
+  delivery and payment methods are among the available ones and the total does not exceed
+  `maxOrderTotalMinorUnits`. While options reload, the last ones stay on screen but do not count as confirmed.
+- If the selected method is missing from fresh options, the value is cleared rather than replaced, and the address
+  errors are cleared with it; the customer picks again. With no supported delivery or payment methods the form
+  explains that ordering is unavailable.
+- "Картой на сайте" is a disabled design placeholder ("Скоро") with its own radio group name: it is not a form value
+  and never reaches an order. Online payment will arrive as a regular method from the API.
+
 ## Stages
 
 | # | Stage | Status |
@@ -547,6 +570,6 @@ later.
 | 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
 | 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
-| 6a | Frontend: delivery fees from the API, dev rewrite | — |
+| 6a | Frontend: delivery fees from the API, dev rewrite | done locally (see "Frontend: checkout options"); Preview check pending |
 | 6b | Frontend: order submission, retries, order result page | — |
 | 7 | Documentation | — |

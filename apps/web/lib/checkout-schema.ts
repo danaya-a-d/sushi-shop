@@ -1,41 +1,14 @@
 import { z } from "zod";
+import { isDeliveryMethod, isPaymentMethod } from "@/lib/checkout-options";
 
 /**
- * Данные формы оформления заказа: единый источник правды для типов, проверок и
- * вариантов выбора. Zod-схема проверяет значения, а TypeScript-тип формы
- * выводится из неё (`z.infer`), поэтому они не могут разойтись.
+ * Данные формы оформления заказа: единый источник правды для типов и проверок.
+ * Zod-схема проверяет значения, а TypeScript-типы формы выводятся из неё, поэтому они не могут разойтись.
  *
- * Стоимость доставки здесь демонстрационная: итоговую сумму и условия заказа
- * позже будет пересчитывать и проверять NestJS.
+ * Схема проверяет только то, что ввёл пользователь. Тарифов и доступности способов здесь нет:
+ * их сообщает API (GET /checkout/options, см. lib/checkout-options.ts), а итог и условия
+ * заказа пересчитывает и проверяет сервер.
  */
-
-export const deliveryOptions = [
-  { value: "pickup", label: "Самовывоз из ресторана", fee: 0 },
-  { value: "courier", label: "Курьер на дом", fee: 700 },
-] as const;
-
-export type DeliveryMethod = (typeof deliveryOptions)[number]["value"];
-
-/** Способы оплаты, которые можно выбрать сейчас. «Картой на сайте» появится вместе с платёжной интеграцией. */
-export const paymentOptions = [
-  { value: "cash", label: "Наличными при получении" },
-  { value: "card_on_delivery", label: "Картой при получении" },
-] as const;
-
-export type PaymentMethod = (typeof paymentOptions)[number]["value"];
-
-const deliveryValues = deliveryOptions.map((option) => option.value) as [
-  DeliveryMethod,
-  ...DeliveryMethod[],
-];
-const paymentValues = paymentOptions.map((option) => option.value) as [
-  PaymentMethod,
-  ...PaymentMethod[],
-];
-
-export function getDeliveryFee(method: DeliveryMethod): number {
-  return deliveryOptions.find((option) => option.value === method)?.fee ?? 0;
-}
 
 // Буквы любых алфавитов (кириллица, латиница и т. д.), пробелы, дефис, апостроф и точка.
 const NAME_PATTERN = /^\p{L}[\p{L}\p{M}\s'’.-]*$/u;
@@ -101,7 +74,10 @@ export const checkoutSchema = z
           [isValidPhone, "Введите корректный номер телефона"],
         ]),
       ),
-    delivery: z.enum(deliveryValues, "Выберите способ доставки"),
+    // Пустая строка — способ не выбран (например, выбранный стал недоступен после обновления условий).
+    // refine, а не z.enum: ошибка типа у enum прерывала бы проверки объекта, и вместе с ней пропадали бы
+    // ошибки адреса. Предикат сужает тип результата до известных кодов.
+    delivery: z.string().refine(isDeliveryMethod, "Выберите способ доставки"),
     // Адресные поля всегда присутствуют в значениях формы (чтобы введённое не терялось
     // при переключении доставки); обязательность и длина проверяются в superRefine ниже.
     street: z.string().trim(),
@@ -110,7 +86,7 @@ export const checkoutSchema = z
     floor: z.string().trim(),
     intercom: z.string().trim(),
     comment: z.string().trim().max(500, "Не больше 500 символов"),
-    payment: z.enum(paymentValues, "Выберите способ оплаты"),
+    payment: z.string().refine(isPaymentMethod, "Выберите способ оплаты"),
   })
   .superRefine((values, context) => {
     // Самовывоз: адрес скрыт и не участвует в проверке (значения остаются в форме)
@@ -130,9 +106,13 @@ export const checkoutSchema = z
     }
   });
 
-export type CheckoutFormValues = z.infer<typeof checkoutSchema>;
+/** Значения полей формы (React Hook Form): способ может быть ещё не выбран */
+export type CheckoutFormInput = z.input<typeof checkoutSchema>;
+/** Проверенные данные формы */
+export type CheckoutFormValues = z.output<typeof checkoutSchema>;
 
-export const checkoutDefaultValues: CheckoutFormValues = {
+/** Способы по умолчанию применяются, только если API их предлагает (см. CheckoutForm). */
+export const checkoutDefaultValues: CheckoutFormInput = {
   name: "",
   phone: "",
   delivery: "courier",

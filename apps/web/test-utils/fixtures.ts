@@ -1,6 +1,7 @@
 import { vi } from "vitest";
 import type { FetchProductsByIds, ProductsByIds } from "@/lib/api/browser";
 import type { ApiProduct } from "@/lib/api/types";
+import type { CheckoutOptions } from "@/lib/checkout-options";
 import type { Product } from "@/types/product";
 
 // Управляемые данные для тестов: настоящий API и PostgreSQL не нужны.
@@ -89,4 +90,20 @@ export function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/**
+ * Условия оформления для тестов. Тариф курьера намеренно отличается от серверного (700 ₸):
+ * если frontend где-то подставляет свой тариф, тесты это покажут.
+ */
+export function makeCheckoutOptions(overrides: Partial<CheckoutOptions> = {}): CheckoutOptions {
+  return {
+    deliveryMethods: [
+      { code: "pickup", feeMinorUnits: 0 },
+      { code: "courier", feeMinorUnits: 55_000 },
+    ],
+    paymentMethods: [{ code: "cash" }, { code: "card_on_delivery" }],
+    maxOrderTotalMinorUnits: 100_000_000,
+    ...overrides,
+  };
 }

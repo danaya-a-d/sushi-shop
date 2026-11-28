@@ -48,8 +48,9 @@ export function parseAllowedOrigins(value = process.env.WEB_ORIGINS): string[] {
 }
 
 /**
- * Глобальный префикс маршрутов из API_PREFIX («/api» или «api»). Пусто — маршруты без префикса
- * (локальная разработка). Vercel Services не срезает префикс публичного пути, поэтому там API_PREFIX=/api.
+ * Глобальный префикс маршрутов из API_PREFIX («/api» или «api»). Публичный путь API — /api: Vercel Services
+ * его не срезает, а локально rewrite Next.js передаёт путь без изменений, поэтому и там, и там API_PREFIX=/api.
+ * Пусто — маршруты без префикса (e2e-тесты, где префикс задаётся явно).
  */
 export function parseApiPrefix(value = process.env.API_PREFIX): string {
   return (value ?? '').trim().replace(/^\/+|\/+$/g, '');
@@ -72,9 +73,9 @@ export function getMutationOrigins(env: NodeJS.ProcessEnv = process.env): string
  *
  * Тело запроса: только JSON не больше JSON_BODY_LIMIT; больше — 413 в едином формате ошибок.
  *
- * CORS нужен браузерной корзине, если frontend на другом origin (локальная разработка): разрешены
- * только перечисленные origin и только чтение. На Vercel сайт и API на одном origin, WEB_ORIGINS
- * там не нужен. Серверные запросы Next.js CORS не используют.
+ * CORS: браузер обращается к API на своём origin (/api на Vercel и через rewrite Next.js локально),
+ * поэтому сайту CORS не нужен. Он остаётся только для чтения с origin из WEB_ORIGINS, если frontend
+ * запущен на другом origin. Серверные запросы Next.js CORS не используют.
  */
 export function configureApp(
   app: NestExpressApplication,

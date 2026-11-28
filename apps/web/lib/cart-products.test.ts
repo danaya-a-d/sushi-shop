@@ -127,7 +127,7 @@ describe("selectLines / selectSummary", () => {
       result: answer([A, B]),
     });
     const s = summary(cart(["a", 2], ["b", 1]), registry);
-    expect(s).toMatchObject({ status: "ready", total: 450, totalReliable: true, canCheckout: true });
+    expect(s).toMatchObject({ status: "ready", totalMinorUnits: 45_000, totalReliable: true, canCheckout: true });
   });
 
   it("недоступная позиция остаётся в списке, не входит в сумму и блокирует оформление", () => {
@@ -142,7 +142,7 @@ describe("selectLines / selectSummary", () => {
     expect(lines.map((l) => l.status)).toEqual(["ok", "unavailable"]);
     expect(lines[1]).toMatchObject({ quantity: 3, reason: "missing" });
     const s = summary(c, registry);
-    expect(s).toMatchObject({ hasUnavailable: true, total: 100, canCheckout: false });
+    expect(s).toMatchObject({ hasUnavailable: true, totalMinorUnits: 10_000, canCheckout: false });
   });
 
   it("ошибка загрузки: позиция в статусе error, оформление запрещено", () => {
@@ -186,7 +186,7 @@ describe("selectLines / selectSummary", () => {
       canCheckout: false,
       totalReliable: false,
       totalKnown: true,
-      total: 200,
+      totalMinorUnits: 20_000,
     });
   });
 
@@ -198,7 +198,7 @@ describe("selectLines / selectSummary", () => {
       { type: "request", ids: ["a"] },
       { type: "response", ids: ["a"], seq: 2, result: answer([makeProduct("a", { price: 120 })]) },
     );
-    expect(summary(c, state)).toMatchObject({ status: "ready", canCheckout: true, total: 120 });
+    expect(summary(c, state)).toMatchObject({ status: "ready", canCheckout: true, totalMinorUnits: 12_000 });
   });
 
   it("ready → loading → error: данные остаются, оформление закрыто", () => {

@@ -9,6 +9,7 @@ import { CartStatusNotice } from "@/components/cart/CartStatusNotice";
 import { Button } from "@/components/ui/Button";
 import { SectionTitle } from "@/components/ui/SectionTitle";
 import { formatPrice } from "@/lib/format-price";
+import { minorUnitsToMajor } from "@/lib/money";
 
 const TITLE_ID = "cart-drawer-title";
 
@@ -22,7 +23,7 @@ export function CartDrawer() {
   const { isOpen, close } = useCartDrawer();
   const {
     lines,
-    total,
+    totalMinorUnits,
     totalKnown,
     status,
     hasUnavailable,
@@ -186,7 +187,7 @@ export function CartDrawer() {
 
             <div className="mt-5 flex items-center justify-between gap-4 md:mt-6">
               <p className="text-xl font-medium whitespace-nowrap md:text-4xl">
-                {totalKnown ? formatPrice(total) : ""}
+                {totalKnown ? formatPrice(minorUnitsToMajor(totalMinorUnits)) : ""}
               </p>
               {/* Пока данные не проверены (или есть недоступные товары), вместо ссылки неактивная кнопка.
                   onClick={close}: на самой /checkout путь не меняется, и корзина сама не закроется */}

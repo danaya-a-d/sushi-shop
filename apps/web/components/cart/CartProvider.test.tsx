@@ -6,6 +6,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CartProvider, useCart } from "@/components/cart/CartProvider";
 import { CART_STORAGE_KEY } from "@/lib/cart-storage";
+import { minorUnitsToMajor } from "@/lib/money";
 import { createFakeCatalog, deferred, makeProduct } from "@/test-utils/fixtures";
 import type { ProductsByIds } from "@/lib/api/browser";
 
@@ -17,9 +18,9 @@ function Probe({ extra }: { extra?: React.ReactNode }) {
       <p data-testid="status">{cart.status}</p>
       <p data-testid="ready">{String(cart.isReady)}</p>
       <p data-testid="count">{cart.count}</p>
-      <p data-testid="total">{cart.totalReliable ? cart.total : "unreliable"}</p>
+      <p data-testid="total">{cart.totalReliable ? minorUnitsToMajor(cart.totalMinorUnits) : "unreliable"}</p>
       <p data-testid="can-checkout">{String(cart.canCheckout)}</p>
-      <p data-testid="known-total">{cart.totalKnown ? cart.total : "unknown"}</p>
+      <p data-testid="known-total">{cart.totalKnown ? minorUnitsToMajor(cart.totalMinorUnits) : "unknown"}</p>
       <ul>
         {cart.lines.map((line) => (
           <li key={line.productId} data-testid={`line-${line.productId}`}>

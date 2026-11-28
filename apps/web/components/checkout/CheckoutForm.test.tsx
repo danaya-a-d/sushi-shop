@@ -6,13 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CartProvider, useCart } from "@/components/cart/CartProvider";
 import { CART_STORAGE_KEY } from "@/lib/cart-storage";
 import { formatPrice } from "@/lib/format-price";
-import type { ProductsByIds } from "@/lib/api/browser";
-import { createFakeCatalog, deferred, makeProduct } from "@/test-utils/fixtures";
+import {
+  type FetchCheckoutOptions,
+  type ProductsByIds,
+  createFetchCheckoutOptions,
+} from "@/lib/api/browser";
+import type { CheckoutOptions } from "@/lib/checkout-options";
+import { createFakeCatalog, deferred, makeCheckoutOptions, makeProduct } from "@/test-utils/fixtures";
 import { CheckoutForm } from "./CheckoutForm";
 
 const SUCCESS_NOTICE = /Данные заполнены корректно/;
 
-// У товаров "1" и "2" в управляемом ответе API цена 1250 ₸
+// У товаров "1" и "2" в управляемом ответе API цена 1250 ₸; курьер по тестовым условиям — 550 ₸
 const twoItems = [
   { productId: "1", quantity: 1 },
   { productId: "2", quantity: 1 },
@@ -23,12 +28,13 @@ function seedCart(items: { productId: string; quantity: number }[]) {
 }
 
 let catalog = createFakeCatalog();
+let fetchOptions = vi.fn<FetchCheckoutOptions>();
 
 function renderCheckout() {
   const user = userEvent.setup();
   render(
     <CartProvider fetchProducts={catalog.fetchProducts}>
-      <CheckoutForm recommended={<p>Рекомендации</p>} />
+      <CheckoutForm recommended={<p>Рекомендации</p>} fetchOptions={fetchOptions} />
     </CartProvider>,
   );
   return user;
@@ -71,6 +77,7 @@ beforeEach(() => {
     makeProduct("1", { name: "Запеченный краб" }),
     makeProduct("2", { name: "Радуга" }),
   ]);
+  fetchOptions = vi.fn<FetchCheckoutOptions>(async () => makeCheckoutOptions());
 });
 
 afterEach(() => {
@@ -263,13 +270,13 @@ describe("CheckoutForm: итоговая стоимость", () => {
     seedCart(twoItems);
     const user = await renderForm();
 
-    expectTotal(3200);
+    expectTotal(3050);
 
     await user.click(radio(/Самовывоз/));
     expectTotal(2500);
 
     await user.click(radio(/Курьер на дом/));
-    expectTotal(3200);
+    expectTotal(3050);
   });
 
   it("изменение количества пересчитывает итог", async () => {
@@ -277,10 +284,10 @@ describe("CheckoutForm: итоговая стоимость", () => {
     const user = await renderForm();
 
     await user.click(screen.getByRole("button", { name: "Увеличить количество: Запеченный краб" }));
-    expectTotal(4450);
+    expectTotal(4300);
 
     await user.click(screen.getByRole("button", { name: "Уменьшить количество: Радуга" }));
-    expectTotal(3200);
+    expectTotal(3050);
 
     await user.click(radio(/Самовывоз/));
     expectTotal(2500);
@@ -292,7 +299,7 @@ describe("CheckoutForm: итоговая стоимость", () => {
 
     await user.click(screen.getByRole("button", { name: "Удалить из корзины: Радуга" }));
 
-    expectTotal(1950);
+    expectTotal(1800);
   });
 });
 
@@ -302,6 +309,7 @@ describe("CheckoutForm: недоступные возможности", () => {
     await renderForm();
 
     expect(radio(/Картой на сайте/)).toBeDisabled();
+    expect(radio(/Картой на сайте/)).toHaveAccessibleDescription("Скоро");
     expect(radio(/Картой при получении/)).toBeChecked();
     expect(screen.getByRole("textbox", { name: "Промокод" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Применить" })).toBeDisabled();
@@ -314,7 +322,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     seedCart(twoItems);
     render(
       <CartProvider fetchProducts={() => pending.promise}>
-        <CheckoutForm recommended={null} />
+        <CheckoutForm recommended={null} fetchOptions={fetchOptions} />
       </CartProvider>,
     );
 
@@ -332,7 +340,7 @@ describe("CheckoutForm: данные товаров из API", () => {
       }),
     );
     await waitFor(() => expect(submit()).toBeEnabled());
-    expectTotal(3200);
+    expectTotal(3050);
   });
 
   it("недоступный товар остаётся в списке, блокирует оформление и убирается кнопкой удаления", async () => {
@@ -349,7 +357,7 @@ describe("CheckoutForm: данные товаров из API", () => {
 
     await waitFor(() => expect(submit()).toBeEnabled());
     expect(screen.queryByText("Товар временно недоступен")).not.toBeInTheDocument();
-    expectTotal(1950);
+    expectTotal(1800);
   });
 
   it("удалённый из меню товар помечается отдельным текстом", async () => {
@@ -376,7 +384,7 @@ describe("CheckoutForm: данные товаров из API", () => {
 
     await waitFor(() => expect(submit()).toBeEnabled());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expectTotal(3200);
+    expectTotal(3050);
   });
 
   it("при открытии checkout перепроверяет актуальную цену", async () => {
@@ -384,7 +392,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     catalog.setProduct(makeProduct("2", { name: "Радуга", price: 1000 }));
     await renderForm();
 
-    expectTotal(2950);
+    expectTotal(2800);
   });
 
   it("не отправляет форму при недоступных позициях даже при корректных данных", async () => {
@@ -418,7 +426,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     };
     render(
       <CartProvider fetchProducts={fetchProducts}>
-        <CheckoutForm recommended={null} />
+        <CheckoutForm recommended={null} fetchOptions={fetchOptions} />
         <RefreshButton />
       </CartProvider>,
     );
@@ -432,7 +440,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     expect(submit()).toBeDisabled();
     expect(screen.getByText("Проверяем цены и наличие товаров…")).toBeInTheDocument();
     // последняя известная сумма остаётся на экране
-    expectTotal(3200);
+    expectTotal(3050);
     await user.click(submit());
     expect(screen.queryByText(SUCCESS_NOTICE)).not.toBeInTheDocument();
 
@@ -445,7 +453,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     );
 
     await waitFor(() => expect(submit()).toBeEnabled());
-    expectTotal(2950);
+    expectTotal(2800);
     await user.click(submit());
     expect(await screen.findByText(SUCCESS_NOTICE)).toBeInTheDocument();
   });
@@ -464,7 +472,7 @@ describe("CheckoutForm: данные товаров из API", () => {
     };
     render(
       <CartProvider fetchProducts={fetchProducts}>
-        <CheckoutForm recommended={null} />
+        <CheckoutForm recommended={null} fetchOptions={fetchOptions} />
         <RefreshButton />
       </CartProvider>,
     );
@@ -478,5 +486,184 @@ describe("CheckoutForm: данные товаров из API", () => {
     expect(submit()).toBeDisabled();
     expect(field("Имя и фамилия")).toHaveValue("Иван Петров");
     expect(JSON.parse(localStorage.getItem(CART_STORAGE_KEY) ?? "null")).toEqual({ items: twoItems });
+  });
+});
+
+describe("CheckoutForm: условия оформления из API", () => {
+  /** Текст суммы в блоке «Итого» (число с ₸ или «—») */
+  const totalText = () =>
+    within(screen.getByRole("heading", { name: "Итого:" }).parentElement as HTMLElement)
+      .getAllByText(/₸|^—$/)
+      .map((element) => element.textContent?.replace(/\s/g, " "));
+
+  it("тариф, порядок и состав способов берутся из ответа API, а не из констант frontend", async () => {
+    seedCart(twoItems);
+    fetchOptions.mockResolvedValue(
+      makeCheckoutOptions({
+        deliveryMethods: [
+          { code: "courier", feeMinorUnits: 12_345 },
+          { code: "pickup", feeMinorUnits: 0 },
+        ],
+        paymentMethods: [{ code: "card_on_delivery" }],
+      }),
+    );
+    await renderForm();
+
+    expect(radio(/Курьер на дом/).closest("label")?.textContent?.replace(/\s/g, " ")).toBe(
+      "Курьер на дом (+123,45 ₸)",
+    );
+    expect(
+      screen.getAllByRole("radio", { name: /Курьер|Самовывоз/ }).map((input) => input.getAttribute("value")),
+    ).toEqual(["courier", "pickup"]);
+    expect(screen.queryByRole("radio", { name: "Наличными при получении" })).not.toBeInTheDocument();
+    expectTotal(2623.45);
+    expect(fetchOptions).toHaveBeenCalledTimes(1);
+  });
+
+  it("пока условия загружаются: заглушки вместо вариантов, «—» вместо суммы, отправка закрыта", async () => {
+    seedCart(twoItems);
+    const pending = deferred<CheckoutOptions>();
+    fetchOptions.mockReturnValue(pending.promise);
+    const user = renderCheckout();
+    await screen.findByRole("heading", { name: "Ваш заказ" });
+    await fillContacts(user);
+
+    expect(screen.getByText("Загружаем условия доставки и оплаты…")).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /Курьер/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Доставка" })).toHaveAttribute("aria-busy", "true");
+    expect(totalText()).toEqual(["—"]);
+    expect(submit()).toBeDisabled();
+    await user.click(submit());
+    expect(screen.queryByText(SUCCESS_NOTICE)).not.toBeInTheDocument();
+
+    await act(async () => pending.resolve(makeCheckoutOptions()));
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(radio(/Курьер на дом/)).toBeChecked();
+    expect(screen.getByRole("group", { name: "Доставка" })).not.toHaveAttribute("aria-busy");
+    expect(screen.queryByText("Загружаем условия доставки и оплаты…")).not.toBeInTheDocument();
+    expectTotal(3050);
+  });
+
+  it("ошибка загрузки: сообщение с повтором, оформление закрыто; после повтора доступно, введённое сохранено", async () => {
+    seedCart(twoItems);
+    fetchOptions.mockRejectedValueOnce(new Error("503"));
+    const user = renderCheckout();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Не удалось загрузить условия доставки и оплаты");
+    expect(totalText()).toEqual(["—"]);
+    expect(screen.queryByRole("radio", { name: /Наличными/ })).not.toBeInTheDocument();
+    await fillContacts(user);
+    expect(submit()).toBeDisabled();
+
+    await user.click(within(alert).getByRole("button", { name: "Повторить" }));
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(fetchOptions).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(field("Имя и фамилия")).toHaveValue("Иван Петров");
+    await fillAddress(user);
+    await user.click(submit());
+    expect(await screen.findByText(SUCCESS_NOTICE)).toBeInTheDocument();
+  });
+
+  it("выбранного способа нет в ответе: он снимается, другой не выбирается сам, итог не показывается", async () => {
+    seedCart(twoItems);
+    fetchOptions.mockResolvedValue(
+      makeCheckoutOptions({ deliveryMethods: [{ code: "pickup", feeMinorUnits: 0 }] }),
+    );
+    const user = renderCheckout();
+
+    const pickup = await screen.findByRole("radio", { name: /Самовывоз/ });
+    expect(await screen.findByText(/Выберите способ доставки, чтобы увидеть/)).toBeInTheDocument();
+    expect(pickup).not.toBeChecked();
+    expect(screen.queryByRole("radio", { name: /Курьер/ })).not.toBeInTheDocument();
+    expect(queryField("Улица")).not.toBeInTheDocument();
+    expect(totalText()).toEqual(["—"]);
+    expect(submit()).toBeDisabled();
+
+    await user.click(pickup);
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expectTotal(2500);
+    await fillContacts(user);
+    await user.click(submit());
+    expect(await screen.findByText(SUCCESS_NOTICE)).toBeInTheDocument();
+  });
+
+  it("после повтора выбранная оплата исчезла из условий: значение снимается, нужен новый выбор", async () => {
+    seedCart(twoItems);
+    fetchOptions
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce(makeCheckoutOptions({ paymentMethods: [{ code: "cash" }] }));
+    const user = renderCheckout();
+
+    await user.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Повторить" }));
+
+    const cash = await screen.findByRole("radio", { name: "Наличными при получении" });
+    expect(screen.queryByRole("radio", { name: "Картой при получении" })).not.toBeInTheDocument();
+    expect(cash).not.toBeChecked();
+    expect(submit()).toBeDisabled();
+    expectTotal(3050);
+
+    await user.click(cash);
+    await waitFor(() => expect(submit()).toBeEnabled());
+  });
+
+  it("неизвестные коды из API не показываются и не выбираются; без поддерживаемых способов — понятное сообщение", async () => {
+    seedCart(twoItems);
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        currency: "KZT",
+        deliveryMethods: [{ code: "drone", feeMinorUnits: 100 }],
+        paymentMethods: [{ code: "crypto" }, { code: "cash" }],
+        maxOrderTotalMinorUnits: 100_000_000,
+      }),
+    );
+    fetchOptions.mockImplementation(createFetchCheckoutOptions({ fetchImpl }));
+    renderCheckout();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Сейчас нет доступных способов доставки. Оформить заказ пока нельзя.",
+    );
+    expect(String(fetchImpl.mock.calls[0][0])).toBe("/api/checkout/options");
+    expect(screen.queryByRole("radio", { name: /drone|crypto/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Наличными при получении" })).not.toBeChecked();
+    expect(totalText()).toEqual(["—"]);
+    expect(submit()).toBeDisabled();
+  });
+
+  it("нет поддерживаемых способов оплаты: сообщение и блокировка", async () => {
+    seedCart(twoItems);
+    fetchOptions.mockResolvedValue(makeCheckoutOptions({ paymentMethods: [] }));
+    renderCheckout();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Сейчас нет доступных способов оплаты");
+    expect(radio(/Курьер на дом/)).toBeChecked();
+    expect(submit()).toBeDisabled();
+  });
+
+  it("сумма выше лимита сервера: сообщение и блокировка; в пределах лимита — снова можно", async () => {
+    seedCart(twoItems);
+    // Лимит 3000 ₸: с курьером (2500 + 550) больше лимита, самовывоз (2500) — в пределах
+    fetchOptions.mockResolvedValue(makeCheckoutOptions({ maxOrderTotalMinorUnits: 300_000 }));
+    const user = renderCheckout();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent?.replace(/\s/g, " ")).toContain("Сумма заказа больше 3 000 ₸");
+    expect(submit()).toBeDisabled();
+
+    await user.click(radio(/Самовывоз/));
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expectTotal(2500);
+  });
+
+  it("сумма ровно на лимите разрешена", async () => {
+    seedCart(twoItems);
+    fetchOptions.mockResolvedValue(makeCheckoutOptions({ maxOrderTotalMinorUnits: 305_000 }));
+    await renderForm();
+
+    expectTotal(3050);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

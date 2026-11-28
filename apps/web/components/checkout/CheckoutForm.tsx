@@ -1,44 +1,57 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { CartLineItem } from "@/components/cart/CartLineItem";
 import { useCart } from "@/components/cart/CartProvider";
 import { CartStatusNotice } from "@/components/cart/CartStatusNotice";
 import { Button } from "@/components/ui/Button";
+import { type FetchCheckoutOptions, fetchCheckoutOptions } from "@/lib/api/browser";
 import {
+  DELIVERY_METHOD_LABELS,
+  PAYMENT_METHOD_LABELS,
+  computeCheckoutTotal,
+  getCheckoutBlocker,
+} from "@/lib/checkout-options";
+import {
+  type CheckoutFormInput,
   type CheckoutFormValues,
   checkoutDefaultValues,
   checkoutSchema,
-  deliveryOptions,
-  getDeliveryFee,
-  paymentOptions,
 } from "@/lib/checkout-schema";
 import { formatPrice } from "@/lib/format-price";
-import { majorToMinorUnits, minorUnitsToMajor } from "@/lib/money";
-import { RadioOption, TextAreaField, TextField } from "./fields";
+import { minorUnitsToMajor } from "@/lib/money";
+import { MethodChoices } from "./MethodChoices";
+import { OrderSummary, SummaryMessage } from "./OrderSummary";
+import { FieldError, RadioOption, TextAreaField, TextField } from "./fields";
 import { checkoutHeading } from "./styles";
+import { useCheckoutOptions } from "./useCheckoutOptions";
 
 type CheckoutFormProps = {
   /** Серверный блок «Может понравиться»: передаётся готовым, чтобы остаться серверным компонентом */
   recommended: ReactNode;
+  /** Загрузка условий оформления из API; в тестах подменяется */
+  fetchOptions?: FetchCheckoutOptions;
 };
 
 const SUBMIT_NOTICE =
   "Данные заполнены корректно. Заказ не отправлен: оформление пока работает в демонстрационном режиме.";
 
+const ADDRESS_FIELDS = ["street", "house", "apartment", "floor", "intercom"] as const;
+
 // Раздел формы: на tablet колонка полей 630 px (как в макете), на mobile и desktop занимает всю ширину колонки
 const fieldsetClass = "min-w-0 md:max-w-[630px] lg:max-w-none";
 
 /**
- * Оформление заказа. Корзина берётся из CartProvider (не копируется), значения
- * формы живут в React Hook Form, а их проверка описана Zod-схемой.
+ * Оформление заказа. Корзина берётся из CartProvider (не копируется), условия оформления
+ * (тарифы, способы, лимит) — из API, значения формы живут в React Hook Form, а их проверка
+ * описана Zod-схемой. Итог считается из этих данных при каждом рендере и нигде не хранится.
  */
-export function CheckoutForm({ recommended }: CheckoutFormProps) {
+export function CheckoutForm({ recommended, fetchOptions = fetchCheckoutOptions }: CheckoutFormProps) {
   const {
     lines,
-    total,
+    totalMinorUnits: itemsMinorUnits,
     totalKnown,
     status,
     hasUnavailable,
@@ -56,22 +69,47 @@ export function CheckoutForm({ recommended }: CheckoutFormProps) {
     if (isReady) refresh();
   }, [isReady, refresh]);
 
+  // Условия оформления загружаются параллельно с восстановлением и проверкой корзины
+  const { state: optionsState, reload: reloadOptions } = useCheckoutOptions(fetchOptions);
+  const options = optionsState.options;
+
   const {
     register,
     handleSubmit,
     control,
     clearErrors,
-    formState: { errors },
-  } = useForm<CheckoutFormValues>({
+    setValue,
+    formState: { errors, isSubmitted },
+  } = useForm<CheckoutFormInput, unknown, CheckoutFormValues>({
     resolver: zodResolver(checkoutSchema),
     defaultValues: checkoutDefaultValues,
   });
 
-  // useWatch подписывает на одно поле: форма перерисуется при смене доставки, но не на каждый ввод в других полях
+  // useWatch подписывает на отдельные поля: форма перерисуется при смене способа, но не на каждый ввод в других полях
   const delivery = useWatch({ control, name: "delivery" });
+  const payment = useWatch({ control, name: "payment" });
   const isCourier = delivery === "courier";
 
   const [notice, setNotice] = useState(false);
+
+  // Условия из API изменились (первая загрузка, повтор): способ, которого среди них нет, снимается,
+  // а не заменяется другим — пользователь сам выбирает из доступных, без выбора форма не отправится.
+  // Неизвестные frontend варианты сюда не попадают вовсе (их отбрасывает toCheckoutOptions).
+  useEffect(() => {
+    if (optionsState.status !== "ready") return;
+    const { deliveryMethods, paymentMethods } = optionsState.options;
+    if (delivery !== "" && !deliveryMethods.some((method) => method.code === delivery)) {
+      setValue("delivery", "", { shouldValidate: isSubmitted });
+      // Адрес скрывается вместе с курьером: его ошибки больше не актуальны
+      clearErrors([...ADDRESS_FIELDS]);
+    }
+    if (payment !== "" && !paymentMethods.some((method) => method.code === payment)) {
+      setValue("payment", "", { shouldValidate: isSubmitted });
+    }
+  }, [optionsState, delivery, payment, isSubmitted, setValue, clearErrors]);
+
+  const deliveryErrorId = useId();
+  const paymentErrorId = useId();
 
   // Удалили позицию, на которой стоял фокус: кнопка исчезла, фокус «упал» на body.
   // Возвращаем его на заголовок раздела (в пустом состоянии он тоже есть).
@@ -117,17 +155,36 @@ export function CheckoutForm({ recommended }: CheckoutFormProps) {
     );
   }
 
-  // Итог считается при каждом рендере из актуальной корзины и выбранной доставки,
-  // в состоянии он не хранится: при смене доставки пересчитывается сам.
-  const orderTotal = minorUnitsToMajor(majorToMinorUnits(total) + majorToMinorUnits(getDeliveryFee(delivery)));
+  // Итог: товары + тариф выбранного способа из последних полученных условий, в целых тиынах.
+  // null — способ не выбран или недоступен: сумма без подтверждённого тарифа не показывается.
+  const checkoutTotal = options ? computeCheckoutTotal(itemsMinorUnits, delivery, options) : null;
+  const blocker = optionsState.status === "ready" ? getCheckoutBlocker(optionsState.options) : null;
 
-  // Здесь будет отправка заказа на сервер. API уже подключён, но endpoint создания заказов
-  // пока не реализован: данные не отправляются и не сохраняются, корзина не очищается,
-  // переход на другую страницу не выполняется.
-  // Недоступные позиции или непроверенные цены оформлению мешают (кнопка к тому же заблокирована).
+  // Отправить можно, только когда всё подтверждено сейчас: корзина проверена API, условия получены
+  // в последней загрузке (во время повторной старые не считаются подтверждёнными), выбранные способы
+  // среди доступных и сумма в пределах лимита сервера.
+  const canSubmit =
+    canCheckout &&
+    optionsState.status === "ready" &&
+    blocker === null &&
+    checkoutTotal !== null &&
+    !checkoutTotal.exceedsLimit &&
+    optionsState.options.paymentMethods.some((method) => method.code === payment);
+
+  // Здесь будет отправка заказа на сервер (этап 6б: POST /orders, expectedTotalMinorUnits =
+  // checkoutTotal.totalMinorUnits). Пока данные не отправляются и не сохраняются, корзина не очищается,
+  // переход на другую страницу не выполняется. Без подтверждённых условий отправки нет (кнопка к тому же заблокирована).
   const onValid = () => {
-    if (canCheckout) setNotice(true);
+    if (canSubmit) setNotice(true);
   };
+
+  const limitAlert =
+    checkoutTotal?.exceedsLimit && options ? (
+      <SummaryMessage>
+        Сумма заказа больше {formatPrice(minorUnitsToMajor(options.maxOrderTotalMinorUnits))}. Уменьшите
+        количество товаров, чтобы оформить заказ.
+      </SummaryMessage>
+    ) : null;
 
   return (
     <form
@@ -187,28 +244,43 @@ export function CheckoutForm({ recommended }: CheckoutFormProps) {
           </div>
         </fieldset>
 
-        <fieldset className={fieldsetClass}>
+        <fieldset
+          className={fieldsetClass}
+          aria-busy={optionsState.status === "loading" || undefined}
+          aria-describedby={errors.delivery ? deliveryErrorId : undefined}
+        >
           <legend className={checkoutHeading}>Доставка</legend>
-          <div className="flex flex-col gap-5">
-            {deliveryOptions.map((option) => (
+          <MethodChoices
+            state={optionsState}
+            count={options?.deliveryMethods.length ?? 0}
+            emptyMessage="Сейчас нет доступных способов доставки. Оформить заказ пока нельзя."
+            showError
+            onRetry={reloadOptions}
+          >
+            {options?.deliveryMethods.map((method) => (
               <RadioOption
-                key={option.value}
-                value={option.value}
+                key={method.code}
+                value={method.code}
                 label={
                   <>
-                    {option.label}{" "}
-                    <span className="text-accent">(+{formatPrice(option.fee)})</span>
+                    {DELIVERY_METHOD_LABELS[method.code]}{" "}
+                    <span className="text-accent">
+                      (+{formatPrice(minorUnitsToMajor(method.feeMinorUnits))})
+                    </span>
                   </>
                 }
                 {...register("delivery", {
-                  // Самовывоз: ошибки скрытых адресных полей больше не актуальны
+                  // Не курьер: ошибки скрытых адресных полей больше не актуальны
                   onChange: (event) => {
-                    if (event.target.value === "pickup") clearErrors(["street", "house"]);
+                    if (event.target.value !== "courier") clearErrors([...ADDRESS_FIELDS]);
                   },
                 })}
               />
             ))}
-          </div>
+          </MethodChoices>
+          {errors.delivery?.message && (
+            <FieldError id={deliveryErrorId}>{errors.delivery.message}</FieldError>
+          )}
         </fieldset>
 
         {/* Комментарий нужен при любой доставке, адресные поля только курьеру.
@@ -249,80 +321,57 @@ export function CheckoutForm({ recommended }: CheckoutFormProps) {
         </div>
       </div>
 
-      <fieldset className={`${fieldsetClass} lg:col-start-2 lg:row-start-1`}>
+      <fieldset
+        className={`${fieldsetClass} lg:col-start-2 lg:row-start-1`}
+        aria-busy={optionsState.status === "loading" || undefined}
+        aria-describedby={errors.payment ? paymentErrorId : undefined}
+      >
         <legend className={checkoutHeading}>Способ оплаты</legend>
-        <div className="flex flex-col gap-5">
-          {paymentOptions.map((option) => (
+        <MethodChoices
+          state={optionsState}
+          count={options?.paymentMethods.length ?? 0}
+          emptyMessage="Сейчас нет доступных способов оплаты. Оформить заказ пока нельзя."
+          showError={false}
+          onRetry={reloadOptions}
+        >
+          {options?.paymentMethods.map((method) => (
             <RadioOption
-              key={option.value}
-              value={option.value}
-              label={option.label}
+              key={method.code}
+              value={method.code}
+              label={PAYMENT_METHOD_LABELS[method.code]}
               {...register("payment")}
             />
           ))}
-          {/* Онлайн-оплаты пока нет: вариант виден по макету, но выбрать его нельзя */}
-          <RadioOption
-            name="payment-online"
-            value="card_online"
-            label="Картой на сайте"
-            note="Онлайн-оплата пока недоступна."
-            disabled
-          />
-        </div>
+          {/* Элемент макета, а не способ оплаты: своё имя группы, в значения формы и заказ не попадает.
+              Онлайн-оплата появится как обычный способ из API (код и подпись в PAYMENT_METHOD_LABELS),
+              тогда эта заглушка удаляется */}
+          <RadioOption name="payment-online" value="" label="Картой на сайте" note="Скоро" disabled />
+        </MethodChoices>
+        {errors.payment?.message && (
+          <FieldError id={paymentErrorId}>{errors.payment.message}</FieldError>
+        )}
       </fieldset>
 
-
-      {/* В DOM «Итого» стоит перед рекомендациями: так порядок Tab совпадает с desktop.
-          Mobile и tablet: order-last переносит полосу «Итого» вниз на всю ширину */}
-      <div className="border-t border-accent pt-5 pb-[30px] max-lg:order-last max-lg:-mx-5 max-lg:mt-[30px] max-lg:px-5 md:pb-[60px] lg:col-start-2 lg:row-start-2 lg:mt-[43px] lg:self-start lg:pt-[27px] lg:pb-0">
-        <h2 className="font-heading text-xl leading-[1.3] md:text-[32px]">Итого:</h2>
-
-        {/* Промокод из макета: пока только отображение, как в корзине */}
-        <div className="mt-5 lg:mt-[31px]">
-          <div className="flex opacity-60">
-            <input
-              type="text"
-              disabled
-              placeholder="Промокод"
-              aria-label="Промокод"
-              aria-describedby="checkout-promo-note"
-              className="h-12 min-w-0 flex-1 rounded-l-full border border-primary bg-lime px-5 text-base placeholder:text-ink/70 md:h-[67px] md:text-2xl"
-            />
-            <button
-              type="button"
-              disabled
-              className="h-12 shrink-0 rounded-r-full bg-primary px-5 font-heading text-base text-on-accent md:h-[67px] md:px-10 md:text-2xl"
-            >
-              Применить
-            </button>
-          </div>
-          <p id="checkout-promo-note" className="mt-2 text-xs opacity-60 md:text-sm">
-            Промокоды появятся позже.
-          </p>
-        </div>
-
-        <div className="mt-5 flex items-center justify-between gap-4 md:mt-[30px]">
-          <p className="text-xl font-medium whitespace-nowrap md:text-4xl">
-            {totalKnown ? formatPrice(orderTotal) : "—"}
-          </p>
-          <Button
-            type="submit"
-            disabled={!canCheckout}
-            className="disabled:opacity-50 disabled:hover:bg-primary"
-          >
-            Оформить заказ
-          </Button>
-        </div>
-
-        <div role="status">
-          {status === "loading" && (
-            <p className="mt-4 text-sm leading-[1.3] md:text-base">Проверяем цены и наличие товаров…</p>
-          )}
-          {notice && (
-            <p className="mt-4 text-sm leading-[1.3] md:text-base">{SUBMIT_NOTICE}</p>
-          )}
-        </div>
-      </div>
+      <OrderSummary
+        total={
+          totalKnown && checkoutTotal ? formatPrice(minorUnitsToMajor(checkoutTotal.totalMinorUnits)) : "—"
+        }
+        canSubmit={canSubmit}
+        alert={limitAlert}
+        status={
+          <>
+            {status === "loading" && <SummaryMessage>Проверяем цены и наличие товаров…</SummaryMessage>}
+            {optionsState.status === "loading" && (
+              <SummaryMessage>Загружаем условия доставки и оплаты…</SummaryMessage>
+            )}
+            {optionsState.status === "ready" && blocker === null && delivery === "" && (
+              <SummaryMessage>Выберите способ доставки, чтобы увидеть итоговую сумму.</SummaryMessage>
+            )}
+            {/* Условия или корзина изменились после проверки: прежнее сообщение уже не относится к заказу */}
+            {notice && canSubmit && <SummaryMessage>{SUBMIT_NOTICE}</SummaryMessage>}
+          </>
+        }
+      />
 
       <div className="lg:col-span-2 lg:row-start-3 lg:mt-[100px]">{recommended}</div>
     </form>

@@ -56,3 +56,19 @@ export type ApiCategory = z.infer<typeof apiCategorySchema>;
 export type ApiProduct = z.infer<typeof apiProductSchema>;
 export type ApiProductsPage = z.infer<typeof apiProductsPageSchema>;
 export type ApiProductsByIds = z.infer<typeof apiProductsByIdsSchema>;
+
+/**
+ * Ответ `GET /checkout/options` (apps/api/src/checkout/checkout-options.ts): тарифы доставки, способы оплаты
+ * и лимит суммы заказа. Коды — строки, а не enum: новый способ на сервере не ломает разбор ответа,
+ * а неизвестные frontend коды отбрасываются mapper-ом.
+ */
+export const apiCheckoutOptionsSchema = z.object({
+  currency: z.literal("KZT"),
+  deliveryMethods: z.array(
+    z.object({ code: z.string(), feeMinorUnits: z.number().int().nonnegative() }),
+  ),
+  paymentMethods: z.array(z.object({ code: z.string() })),
+  maxOrderTotalMinorUnits: z.number().int().positive(),
+});
+
+export type ApiCheckoutOptions = z.infer<typeof apiCheckoutOptionsSchema>;
