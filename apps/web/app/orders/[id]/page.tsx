@@ -3,9 +3,17 @@ import { Suspense } from "react";
 import { Container } from "@/components/layout/Container";
 import { OrderResult, OrderResultSkeleton } from "@/components/order/OrderResult";
 
-// generateStaticParams нет: id заказов при сборке неизвестны и заранее не собираются. При сборке Next.js
-// пререндерит только общую оболочку (шапка, каркас, скелетон), а id и всё, что от него зависит, приходят
-// на каждый запрос: params читается внутри Suspense ниже. Любой UUID обрабатывается одинаково.
+// Шапка читает usePathname() вне Suspense, поэтому маршрут с неизвестным при сборке параметром
+// не получает статическую оболочку и рендерится по запросу целиком (у страниц товаров это даёт
+// настоящий HTTP 404 для несуществующего slug). Cache Components при этом требует хотя бы один путь из
+// generateStaticParams: как у товаров, это служебный id. Он не UUID, поэтому его страница сразу
+// показывает «Заказ не найден» без запроса к API. Настоящие id не ограничены (dynamicParams по умолчанию)
+// и рендерятся на каждый запрос; данные заказа сервер Next.js не получает и не кэширует.
+const BUILD_PLACEHOLDER_ID = "__build-placeholder__";
+
+export function generateStaticParams() {
+  return [{ id: BUILD_PLACEHOLDER_ID }];
+}
 
 export const metadata: Metadata = {
   title: "Ваш заказ — I love Sushi",

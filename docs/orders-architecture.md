@@ -619,10 +619,12 @@ must not pass through page rendering or caching. Only server data is shown (neve
 and items come from the response. A non-UUID id is "not found" without a request; 404 (missing, foreign order, expired
 session) has one message; other failures show "Повторить". Dates are shown in `Asia/Almaty`
 (`apps/web/lib/shop-config.ts`), unknown status or method codes get a fallback label, text is rendered as text only.
-There is no `generateStaticParams`: the build prerenders only the shared shell, every UUID is handled at request time
-(`Cache-Control: private, no-store`). The header reads `usePathname()` inside `Suspense` boundaries (`NavLinks`,
-`CartDrawer`), so a dynamic route can still have a static shell; static pages keep the active menu item in their
-prerendered HTML. The page sets `robots: noindex`. Opening the order removes its retry record.
+`generateStaticParams` returns one placeholder id (not a UUID, so its page shows "not found" without a request):
+Cache Components needs at least one path, as on product pages. Real ids are not limited (`dynamicParams` stays on)
+and are rendered per request; the server never sees order data. The header reads `usePathname()` outside
+`Suspense`, which keeps unknown dynamic params from getting a prebuilt shell: that is what gives unknown products a
+real HTTP 404 on the first request. Moving those reads into `Suspense` was tried and reverted: the product fallback
+shell is then sent first with status 200 (a "soft 404" with `noindex`). The page sets `robots: noindex`. Opening the order removes its retry record.
 
 **Known limitations.**
 

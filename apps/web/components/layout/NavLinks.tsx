@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Suspense } from "react";
 import { NAV_ITEMS, type NavItem } from "@/data/site";
 
 type NavLinksProps = {
@@ -11,37 +10,21 @@ type NavLinksProps = {
   onNavigate?: () => void;
 };
 
-function isActive(pathname: string | null, item: NavItem) {
-  if (pathname === null) return false;
+function isActive(pathname: string, item: NavItem) {
   if (item.href === "/") return pathname === "/";
   return [item.href, ...(item.alsoActiveOn ?? [])].some((path) =>
     pathname.startsWith(path),
   );
 }
 
-/**
- * Основная навигация; активный пункт подчёркнут линией. Адрес читается внутри Suspense: на динамических
- * маршрутах (например /orders/[id]) он известен только в момент запроса. До него — те же ссылки без
- * подсветки (на статических страницах адрес известен при сборке, и запасной вариант не показывается).
- */
-export function NavLinks(props: NavLinksProps) {
-  return (
-    <Suspense fallback={<NavList {...props} pathname={null} />}>
-      <CurrentNavList {...props} />
-    </Suspense>
-  );
-}
-
-function CurrentNavList(props: NavLinksProps) {
-  return <NavList {...props} pathname={usePathname()} />;
-}
-
-function NavList({
+/** Основная навигация; активный пункт подчёркнут линией. */
+export function NavLinks({
   className = "",
   linkClassName = "",
   onNavigate,
-  pathname,
-}: NavLinksProps & { pathname: string | null }) {
+}: NavLinksProps) {
+  const pathname = usePathname();
+
   return (
     <ul className={className}>
       {NAV_ITEMS.map((item) => {
