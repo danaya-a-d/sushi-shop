@@ -1,7 +1,9 @@
 import { vi } from "vitest";
 import type { FetchProductsByIds, ProductsByIds } from "@/lib/api/browser";
-import type { ApiProduct } from "@/lib/api/types";
+import type { OrderClient } from "@/lib/api/orders";
+import type { ApiOrder, ApiProduct } from "@/lib/api/types";
 import type { CheckoutOptions } from "@/lib/checkout-options";
+import type { OrderAttemptResult } from "@/lib/order-outcome";
 import type { Product } from "@/types/product";
 
 // Управляемые данные для тестов: настоящий API и PostgreSQL не нужны.
@@ -107,3 +109,82 @@ export function makeCheckoutOptions(overrides: Partial<CheckoutOptions> = {}): C
     ...overrides,
   };
 }
+
+/** Заказ в ответе API для тестов: id — UUID, суммы — тиыны. */
+export function makeApiOrder(overrides: Partial<ApiOrder> = {}): ApiOrder {
+  return {
+    id: "6f1c2a9e-4b7d-4e2a-9c1f-0a1b2c3d4e5f",
+    number: 42,
+    status: "new",
+    paymentStatus: "unpaid",
+    createdAt: "2026-11-30T09:05:00.000Z",
+    currency: "KZT",
+    customer: { name: "Айгерим Сапарова", phone: "+7 701 123-45-67" },
+    delivery: {
+      method: "courier",
+      address: { street: "Абая", house: "10", apartment: "5", floor: null, intercom: null },
+    },
+    paymentMethod: "card_on_delivery",
+    comment: null,
+    items: [
+      {
+        productId: "1",
+        name: "Запеченный краб",
+        weightGrams: 450,
+        unitPriceMinorUnits: 125_000,
+        quantity: 2,
+        lineTotalMinorUnits: 250_000,
+      },
+    ],
+    subtotalMinorUnits: 250_000,
+    deliveryFeeMinorUnits: 70_000,
+    totalMinorUnits: 320_000,
+    ...overrides,
+  };
+}
+
+type QueuedAttempt = OrderAttemptResult | Promise<OrderAttemptResult> | (() => Promise<OrderAttemptResult>);
+
+/**
+ * Поддельный клиент заказов. Ответы на POST /orders берутся из очереди (`respond`), по умолчанию — 201
+ * с новым id на каждый ключ (повтор с тем же ключом возвращает тот же id, как сервер). Вызовы
+ * записываются: по ним проверяют ключи, тела и число запросов.
+ */
+export function createFakeOrderClient() {
+  const queue: QueuedAttempt[] = [];
+  const idsByKey = new Map<string, string>();
+
+  const createOrder = vi.fn<OrderClient["createOrder"]>(async ({ key }) => {
+    const next = queue.shift();
+    if (next !== undefined) return typeof next === "function" ? next() : next;
+    let id = idsByKey.get(key);
+    if (!id) {
+      id = `00000000-0000-4000-8000-${String(idsByKey.size + 1).padStart(12, "0")}`;
+      idsByKey.set(key, id);
+    }
+    return { kind: "created", orderId: id, order: null };
+  });
+  const ensureGuestSession = vi.fn<OrderClient["ensureGuestSession"]>(async () => true);
+  const fetchOrder = vi.fn<OrderClient["fetchOrder"]>(async () => ({ status: "not-found" }));
+
+  const client: OrderClient = { createOrder, ensureGuestSession, fetchOrder };
+  return {
+    client,
+    createOrder,
+    ensureGuestSession,
+    fetchOrder,
+    /** Следующие ответы на POST /orders по порядку */
+    respond: (...results: QueuedAttempt[]) => void queue.push(...results),
+    /** Тела и ключи всех запросов на создание */
+    sent: () =>
+      createOrder.mock.calls.map(([request]) => ({ key: request.key, body: JSON.parse(request.body) as unknown })),
+  };
+}
+
+export const NETWORK_ERROR: OrderAttemptResult = {
+  kind: "retryable",
+  reason: "network",
+  definite: false,
+  autoRetry: true,
+  retryAfterSeconds: null,
+};

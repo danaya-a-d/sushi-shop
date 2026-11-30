@@ -274,3 +274,22 @@ describe("mergeCarts", () => {
     expect(mergeCarts(emptyCart, cart([B, 1]))).toEqual(cart([B, 1]));
   });
 });
+
+describe("cartReducer: subtract (оформленный заказ)", () => {
+  it("убирает оформленные количества, добавленное позже остаётся", () => {
+    const state = cart([A, 3], [B, 1], ["c", 2]);
+    const next = cartReducer(state, { type: "subtract", items: [{ productId: A, quantity: 2 }, { productId: B, quantity: 1 }] });
+    expect(next).toEqual(cart([A, 1], ["c", 2]));
+  });
+
+  it("товара уже нет в корзине или его меньше заказанного — позиция просто удаляется", () => {
+    const state = cart([A, 1]);
+    expect(cartReducer(state, { type: "subtract", items: [{ productId: A, quantity: 5 }, { productId: B, quantity: 1 }] })).toEqual(emptyCart);
+  });
+
+  it("нечего вычитать — тот же объект (без перерисовки)", () => {
+    const state = cart([A, 1]);
+    expect(cartReducer(state, { type: "subtract", items: [{ productId: B, quantity: 1 }] })).toBe(state);
+    expect(cartReducer(state, { type: "subtract", items: [] })).toBe(state);
+  });
+});

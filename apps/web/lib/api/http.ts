@@ -64,6 +64,48 @@ export async function getJson<T>(
   return parsed.data;
 }
 
+/** Ответ API как есть: решение по статусу и телу принимает вызывающий код. */
+export type RawResponse = {
+  status: number;
+  headers: Headers;
+  /** Разобранный JSON; undefined — тела нет или это не JSON (например, страница ошибки прокси) */
+  body: unknown;
+};
+
+/**
+ * Запрос, у которого любой HTTP-статус — результат, а не исключение (POST /orders, где 409 и 422 —
+ * часть контракта). Исключение ApiError("network") — только если ответа нет: сеть, отмена, тайм-аут.
+ */
+export async function requestJson({
+  baseUrl,
+  path,
+  init,
+  fetchImpl = fetch,
+}: RequestOptions): Promise<RawResponse> {
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetchImpl(`${baseUrl}${path}`, {
+      ...init,
+      headers: { Accept: "application/json", ...init?.headers },
+    });
+    // Обрыв во время чтения тела — тоже «ответа нет»: статус без тела не подтверждает результат
+    text = await response.text();
+  } catch (cause) {
+    throw new ApiError(`API недоступен: ${path}`, "network", undefined, { cause });
+  }
+
+  let body: unknown;
+  if (text !== "") {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = undefined;
+    }
+  }
+  return { status: response.status, headers: response.headers, body };
+}
+
 /**
  * Префикс путей API из переменной окружения (например «/api» на Vercel Services, где публичный путь
  * не срезается): «/api», «api/» → «/api»; пусто → «».

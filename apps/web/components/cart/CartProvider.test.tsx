@@ -604,3 +604,80 @@ describe("CartProvider: товары с любой страницы катало
     await waitFor(() => expect(text("can-checkout")).toBe("true"));
   });
 });
+
+describe("CartProvider: оформленный заказ и другие вкладки", () => {
+  /** Другая вкладка записала корзину: браузер присылает событие storage только в остальные вкладки */
+  function otherTabWrites(items: { productId: string; quantity: number }[] | null) {
+    const value = items === null ? null : JSON.stringify({ items });
+    if (value === null) localStorage.removeItem(CART_STORAGE_KEY);
+    else localStorage.setItem(CART_STORAGE_KEY, value);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: CART_STORAGE_KEY, newValue: value }));
+    });
+  }
+
+  it("removeOrdered убирает оформленные количества, остальное сохраняется", async () => {
+    stored([
+      { productId: "1", quantity: 3 },
+      { productId: "2", quantity: 1 },
+    ]);
+    render(
+      <CartProvider fetchProducts={catalog.fetchProducts}>
+        <Probe
+          extra={
+            <RemoveOrdered
+              items={[
+                { productId: "1", quantity: 2 },
+                { productId: "2", quantity: 1 },
+              ]}
+            />
+          }
+        />
+      </CartProvider>,
+    );
+    await waitFor(() => expect(text("count")).toBe("4"));
+
+    await click("remove-ordered");
+
+    expect(text("count")).toBe("1");
+    expect(readStored()).toEqual({ items: [{ productId: "1", quantity: 1 }] });
+  });
+
+  it("корзина, изменённая в другой вкладке, заменяет текущую (оформленные товары не «возвращаются»)", async () => {
+    stored([{ productId: "1", quantity: 2 }]);
+    renderCart();
+    await waitFor(() => expect(text("count")).toBe("2"));
+
+    otherTabWrites([{ productId: "2", quantity: 1 }]);
+
+    expect(text("count")).toBe("1");
+    await waitFor(() => expect(screen.getByTestId("line-2")).toHaveTextContent("ok:1"));
+    // следующее изменение здесь продолжает корзину другой вкладки, а не устаревшую свою
+    await click("inc1");
+    expect(readStored()).toEqual({
+      items: [
+        { productId: "2", quantity: 1 },
+        { productId: "1", quantity: 1 },
+      ],
+    });
+  });
+
+  it("корзину очистили в другой вкладке — здесь она тоже пуста; события чужих ключей игнорируются", async () => {
+    stored([{ productId: "1", quantity: 2 }]);
+    renderCart();
+    await waitFor(() => expect(text("count")).toBe("2"));
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "other-key", newValue: "x" }));
+    });
+    expect(text("count")).toBe("2");
+
+    otherTabWrites(null);
+    expect(text("count")).toBe("0");
+  });
+});
+
+function RemoveOrdered({ items }: { items: { productId: string; quantity: number }[] }) {
+  const cart = useCart();
+  return <button onClick={() => cart.removeOrdered(items)}>remove-ordered</button>;
+}

@@ -285,3 +285,31 @@ describe("checkoutSchema: способ доставки", () => {
     expect(Object.keys(errors).sort()).toEqual(["house", "name", "payment", "phone", "street"]);
   });
 });
+
+describe("checkoutSchema: те же правила формата, что на сервере", () => {
+  it("имя и телефон: табуляция и перевод строки не принимаются (только пробел)", () => {
+    expect(errorsOf({ ...validPickup, name: "Иван\tПетров" }).name).toEqual(["Используйте буквы, пробел и дефис"]);
+    expect(errorsOf({ ...validPickup, name: "Иван\nПетров" }).name).toBeDefined();
+    expect(errorsOf({ ...validPickup, phone: "+7 701\t1234567" }).phone).toEqual(["Введите корректный номер телефона"]);
+  });
+
+  it("комментарий: переводы строк приводятся к \n, управляющие символы отклоняются", () => {
+    const result = checkoutSchema.safeParse({ ...validPickup, comment: "Позвоните\r\nзаранее\r" });
+    expect(result.success && result.data.comment).toBe("Позвоните\nзаранее");
+    expect(errorsOf({ ...validPickup, comment: "код\t12" }).comment).toEqual([
+      "Уберите табуляцию и другие служебные символы",
+    ]);
+  });
+
+  it("комментарий: длина считается после замены \r\n", () => {
+    const lines = "а\r\n".repeat(250);
+    expect(errorsOf({ ...validPickup, comment: lines }).comment).toBeUndefined();
+    expect(errorsOf({ ...validPickup, comment: "а".repeat(501) }).comment).toEqual(["Не больше 500 символов"]);
+  });
+
+  it("адрес курьера: управляющие символы отклоняются", () => {
+    expect(errorsOf({ ...validCourier, street: "Хрещатик\t", house: "2\u00075" })).toEqual({
+      house: ["Уберите табуляцию и другие служебные символы"],
+    });
+  });
+});

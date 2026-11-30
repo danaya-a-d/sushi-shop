@@ -1,21 +1,30 @@
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/Button";
 
+export type SummaryAction = {
+  label: string;
+  /** submit — отправка формы; иначе обработчик кнопки (повтор отправки, отказ от неподтверждённого заказа) */
+  onClick?: () => void;
+  disabled: boolean;
+  /** Идёт отправка: кнопка заблокирована и озвучивается как занятая */
+  busy?: boolean;
+};
+
 type OrderSummaryProps = {
   /** Готовая к показу сумма или «—», если итог сейчас не подтверждён */
   total: string;
-  canSubmit: boolean;
-  /** Проблема, из-за которой заказ нельзя оформить (озвучивается сразу, role="alert") */
+  action: SummaryAction;
+  /** Проблема, из-за которой заказ не оформлен или его нельзя оформить (озвучивается сразу, role="alert") */
   alert?: ReactNode;
-  /** Ход проверки и результат отправки (вежливое озвучивание, role="status") */
+  /** Ход проверки и отправки (вежливое озвучивание, role="status") */
   status?: ReactNode;
 };
 
 /**
- * Блок «Итого»: промокод (пока только отображение), сумма, кнопка отправки и сообщения о состоянии.
- * Только отображение: что показывать и можно ли отправлять, решает CheckoutForm.
+ * Блок «Итого»: промокод (пока только отображение), сумма, кнопка и сообщения о состоянии.
+ * Только отображение: что показывать и что делает кнопка, решает CheckoutForm.
  */
-export function OrderSummary({ total, canSubmit, alert, status }: OrderSummaryProps) {
+export function OrderSummary({ total, action, alert, status }: OrderSummaryProps) {
   return (
     // В DOM «Итого» стоит перед рекомендациями: так порядок Tab совпадает с desktop.
     // Mobile и tablet: order-last переносит полосу «Итого» вниз на всю ширину
@@ -49,13 +58,19 @@ export function OrderSummary({ total, canSubmit, alert, status }: OrderSummaryPr
       <div className="mt-5 flex items-center justify-between gap-4 md:mt-[30px]">
         <p className="text-xl font-medium whitespace-nowrap md:text-4xl">{total}</p>
         <Button
-          type="submit"
-          disabled={!canSubmit}
+          type={action.onClick ? "button" : "submit"}
+          onClick={action.onClick}
+          disabled={action.disabled}
+          aria-busy={action.busy || undefined}
+          aria-describedby="checkout-demo-note"
           className="disabled:opacity-50 disabled:hover:bg-primary"
         >
-          Оформить заказ
+          {action.label}
         </Button>
       </div>
+      <p id="checkout-demo-note" className="mt-2 text-xs opacity-60 md:text-sm">
+        Демонстрационный магазин: заказы сохраняются как тестовые, ресторан их не выполняет.
+      </p>
 
       {/* role="alert" озвучивается при появлении, поэтому элемент добавляется вместе с сообщением */}
       {alert && <div role="alert">{alert}</div>}

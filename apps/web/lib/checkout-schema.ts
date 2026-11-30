@@ -10,13 +10,22 @@ import { isDeliveryMethod, isPaymentMethod } from "@/lib/checkout-options";
  * заказа пересчитывает и проверяет сервер.
  */
 
-// Буквы любых алфавитов (кириллица, латиница и т. д.), пробелы, дефис, апостроф и точка.
-const NAME_PATTERN = /^\p{L}[\p{L}\p{M}\s'’.-]*$/u;
+// Правила совпадают с серверной схемой (apps/api/src/orders/create-order.schema.ts): то, что прошло
+// проверку формы, сервер не отклонит из-за формата.
+
+// Буквы любых алфавитов (кириллица, латиница и т. д.), пробел, дефис, апостроф и точка.
+// Именно пробел, а не любой пробельный символ: табуляцию и перевод строки сервер не принимает.
+const NAME_PATTERN = /^\p{L}[\p{L}\p{M} '’.-]*$/u;
 // Международный вид: необязательный «+», затем цифры и привычные разделители.
-const PHONE_PATTERN = /^\+?[\d\s().-]+$/;
+const PHONE_PATTERN = /^\+?[\d ().-]+$/;
 const PHONE_MIN_DIGITS = 7;
 // Максимум по стандарту E.164
 const PHONE_MAX_DIGITS = 15;
+
+// Управляющие символы (табуляция и т. п.) сервер не принимает; в комментарии разрешён только перевод строки
+const NO_CONTROL_CHARS = /^\P{Cc}*$/u;
+const NO_CONTROL_CHARS_EXCEPT_NEWLINE = /^(?:\n|\P{Cc})*$/u;
+const CONTROL_CHARS_MESSAGE = "Уберите табуляцию и другие служебные символы";
 
 function isValidPhone(value: string): boolean {
   if (!PHONE_PATTERN.test(value)) return false;
@@ -85,7 +94,16 @@ export const checkoutSchema = z
     apartment: z.string().trim(),
     floor: z.string().trim(),
     intercom: z.string().trim(),
-    comment: z.string().trim().max(500, "Не больше 500 символов"),
+    // Переводы строк приводятся к \n, как на сервере: \r — управляющий символ, а длина считается после замены
+    comment: z
+      .string()
+      .transform((value) => value.replace(/\r\n?/g, "\n").trim())
+      .superRefine(
+        firstError([
+          [(value) => value.length <= 500, "Не больше 500 символов"],
+          [(value) => NO_CONTROL_CHARS_EXCEPT_NEWLINE.test(value), CONTROL_CHARS_MESSAGE],
+        ]),
+      ),
     payment: z.string().refine(isPaymentMethod, "Выберите способ оплаты"),
   })
   .superRefine((values, context) => {
@@ -102,6 +120,8 @@ export const checkoutSchema = z
     for (const field of Object.keys(ADDRESS_LIMITS) as (keyof typeof ADDRESS_LIMITS)[]) {
       if (values[field].length > ADDRESS_LIMITS[field]) {
         context.addIssue({ code: "custom", path: [field], message: ADDRESS_LIMIT_MESSAGES[field] });
+      } else if (!NO_CONTROL_CHARS.test(values[field])) {
+        context.addIssue({ code: "custom", path: [field], message: CONTROL_CHARS_MESSAGE });
       }
     }
   });
