@@ -259,11 +259,23 @@ describe("CheckoutForm: итоговая стоимость", () => {
     await user.click(screen.getByRole("button", { name: "Увеличить количество: Запеченный краб" }));
     expectTotal(4300);
 
-    await user.click(screen.getByRole("button", { name: "Уменьшить количество: Радуга" }));
+    await user.click(screen.getByRole("button", { name: "Уменьшить количество: Запеченный краб" }));
     expectTotal(3050);
 
     await user.click(radio(/Самовывоз/));
     expectTotal(2500);
+  });
+
+  it("при 1 шт «−» неактивен: позиция и итог не меняются", async () => {
+    seedCart(twoItems);
+    const user = await renderForm();
+    const minus = screen.getByRole("button", { name: "Уменьшить количество: Радуга" });
+
+    expect(minus).toHaveAttribute("aria-disabled", "true");
+    await user.click(minus);
+    expectTotal(3050);
+    expect(screen.getByRole("heading", { name: "Радуга" })).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(CART_STORAGE_KEY) ?? "{}").items).toEqual(twoItems);
   });
 
   it("удаление позиции пересчитывает итог", async () => {
