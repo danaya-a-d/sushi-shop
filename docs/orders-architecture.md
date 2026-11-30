@@ -643,8 +643,17 @@ and cross-tab cart sync. Browser E2E tests (Playwright, `apps/web/e2e`, `pnpm --
 build of Next.js with NestJS against a separate local database `<db>_e2e_test` (created, migrated and seeded before the
 run, orders and sessions removed after it): pickup from a product card, courier, reload and Back, owner versus another
 browser session, cross-tab cart update, double submit, a lost 201, an unknown outcome resolved after a reload and
-`409 CART_CHANGED`. Chromium is the main engine; the `@smoke` scenario can also run in Firefox and WebKit with
-`E2E_ALL_BROWSERS=1`.
+`409 CART_CHANGED`, plus the homepage menu and the minimum quantity on checkout. Chromium is the main engine; the
+`@smoke` scenario can also run in Firefox and WebKit with `E2E_ALL_BROWSERS=1`.
+
+**Preview.** Verified on Preview (isolated Neon Preview branch): a pickup and a courier order from the browser, owner
+access by cookie (`GET /api/orders/:id` is 404 without the cookie and from another session), an idempotent replay with
+the same key, a real HTTP 404 for unknown products on the first request, cart and checkout on mobile, tablet and
+desktop widths. Fixes from the manual check: the homepage menu and the checkout recommendations are loaded per request
+(`connection()`), because `API_URL` is not available during the Vercel build and an API error had been prerendered
+into the static shell; in the cart drawer and on checkout the quantity cannot go below 1 (removal only by the delete
+button, the catalog keeps removing at 0); narrow cart items and summary footers choose their layout by container
+width.
 
 ## Stages
 
@@ -656,5 +665,5 @@ browser session, cross-tab cart update, double submit, a lost 201, an unknown ou
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
 | 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
-| 6b | Frontend: order submission, retries, order result page | done locally (unit, component and Playwright E2E tests; Preview pending), see "Frontend: order submission and result page" |
+| 6b | Frontend: order submission, retries, order result page | done (Preview verified, see "Frontend: order submission and result page") |
 | 7 | Documentation | — |
