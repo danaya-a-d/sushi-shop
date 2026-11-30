@@ -24,7 +24,7 @@ export default function CheckoutPage() {
           <CheckoutForm
             recommended={
               <Suspense fallback={null}>
-                <RecommendedProducts />
+                <RecommendedProducts className="lg:col-span-2 lg:row-start-3 lg:mt-[100px]" />
               </Suspense>
             }
           />

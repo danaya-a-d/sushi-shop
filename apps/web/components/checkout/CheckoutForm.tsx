@@ -36,7 +36,11 @@ import { useCheckoutOptions } from "./useCheckoutOptions";
 import { type CreatedOrder, useOrderSubmission } from "./useOrderSubmission";
 
 type CheckoutFormProps = {
-  /** Серверный блок «Может понравиться»: передаётся готовым, чтобы остаться серверным компонентом */
+  /**
+   * Серверный блок «Может понравиться»: передаётся готовым, чтобы остаться серверным компонентом.
+   * Место в сетке формы он задаёт себе сам, без обёртки: если блока нет, пустой ячейки и лишнего
+   * отступа в сетке тоже нет.
+   */
   recommended: ReactNode;
   /** Загрузка условий оформления из API; в тестах подменяется */
   fetchOptions?: FetchCheckoutOptions;
@@ -487,7 +491,7 @@ export function CheckoutForm({
           }
         />
 
-        <div className="lg:col-span-2 lg:row-start-3 lg:mt-[100px]">{recommended}</div>
+        {recommended}
       </form>
     </>
   );
