@@ -227,7 +227,7 @@ case the browser never received the cookie from the lost first response.
 
 Lost responses: before sending, the frontend keeps `{ key, body }` in `sessionStorage` and resends it after a network
 error or a reload; the server answers with the same order. `sessionStorage` is only a retry buffer, never the source of
-order data.
+order data. The client side is described in "Frontend: order submission and result page (stage 6b)".
 
 ## Rate limiting
 
@@ -569,6 +569,81 @@ constants, `NEXT_PUBLIC_API_URL` or local API address; no runtime errors or warn
 Preview database. The interactive checkout UI (tariff and total, states, layouts) was checked manually against the
 local stack.
 
+## Frontend: order submission and result page (stage 6b)
+
+The browser sends all state-changing requests itself (same origin, `/api`): the HttpOnly guest cookie (`Path=/api`)
+and `Origin` are added by the browser, and the WAF counts the customer's IP, not the Next.js server.
+
+**Submission** (`useOrderSubmission`, pure helpers in `apps/web/lib/order-request.ts`, `order-outcome.ts`,
+`pending-order.ts`):
+
+1. The body is built from the validated form, `cart.items` and the total on screen
+   (`expectedTotalMinorUnits = checkoutTotal.totalMinorUnits`) with a fixed field order, so the same data always gives
+   the same JSON string. The server still decides the final price (`409 CART_CHANGED` on a mismatch).
+2. A new intent (a body different from the pending one) gets a new `Idempotency-Key` (`crypto.randomUUID()`), and
+   `POST /guest-session` is called before its first attempt. Retries of the same body reuse the key and do not create
+   a new session unless the server answers 401.
+3. Before the first `POST /orders`, `{ key, body, savedAt, orderId: null }` is written to `sessionStorage`
+   (`sushi-shop:pending-order:v1`). It holds only what is sent; the cookie never reaches JS storage. A record that is
+   corrupt, of another shape or older than 24 hours is deleted and never sent.
+4. A synchronous guard ignores a second submit while one is in flight; the form is a disabled `<fieldset>` while
+   sending, and the summary shows the pending request's total.
+
+**Classifying a response.** The status is read first, our error body is optional (WAF and platform errors use other
+formats). The server checks the key before prices, availability and limits, so the outcome is known for:
+
+| Response | Meaning | Client action |
+| --- | --- | --- |
+| 201 | created; id from the body, or from `Location` if the body is unusable | record gets `orderId`, ordered quantities leave the cart, `router.replace('/orders/{id}')` |
+| 400 `VALIDATION_FAILED`, 409, 422 `ORDER_TOTAL_LIMIT_EXCEEDED`, our 429 | no order with this key in this session | record deleted, form editable; cart and options refreshed (409, 422) or field errors set (400); the next attempt gets a new key |
+| 401 | no session | `POST /guest-session`, one retry with the same key |
+| 422 `IDEMPOTENCY_KEY_REUSED` | the key belongs to another session or content: an order may exist | form stays read-only, record kept, no new key; "Оформить заново" first warns that a second order may be created, and only the confirmation discards the record (the new key appears on the next submit) |
+| network error, 20 s timeout, 5xx not in our format, 201 without an id | unknown: an order may exist | automatic retries with the same key and body after 1 s and 2 s (`Retry-After` up to 5 s is used instead), then read-only form with "Повторить отправку" |
+| our 503 `SERVICE_UNAVAILABLE` | nothing created by this attempt | the same automatic retries |
+| WAF 429 (no `Retry-After`) | nothing created by this attempt | no automatic retry; the message does not promise a wait time |
+| 400 key errors, 403, 413, 415 | rejected before orders are touched | generic message; says nothing about earlier attempts |
+
+A definite answer clears the uncertainty of earlier lost attempts. After a reload, a record without `orderId` is
+resent once automatically ("Проверяем ранее отправленный заказ…", the form shows the sent data); a record with
+`orderId` shows a link to that order instead of sending anything.
+
+**Cart.** Only after 201, and only the ordered quantities are removed (`removeOrdered`): items added during sending
+stay. Whether an order has already been subtracted is recorded next to the cart in `localStorage`
+(`sushi-shop:ordered:v1`, last 20 orders, 7 days), shared by all tabs, so a repeated 201 (reload, replay, a duplicated
+tab that copied `sessionStorage`) never subtracts twice. `CartProvider` listens to `storage` events: a tab with a stale cart takes the newer version instead of writing
+the ordered items back.
+
+**Result page `/orders/[id]`.** The server shell reads the id from `params` inside `Suspense`; the order is loaded in
+the browser with `GET /api/orders/:id` (`no-store`), because the cookie is not sent to page requests and personal data
+must not pass through page rendering or caching. Only server data is shown (never the retry buffer); totals, statuses
+and items come from the response. A non-UUID id is "not found" without a request; 404 (missing, foreign order, expired
+session) has one message; other failures show "Повторить". Dates are shown in `Asia/Almaty`
+(`apps/web/lib/shop-config.ts`), unknown status or method codes get a fallback label, text is rendered as text only.
+There is no `generateStaticParams`: the build prerenders only the shared shell, every UUID is handled at request time
+(`Cache-Control: private, no-store`). The header reads `usePathname()` inside `Suspense` boundaries (`NavLinks`,
+`CartDrawer`), so a dynamic route can still have a static shell; static pages keep the active menu item in their
+prerendered HTML. The page sets `robots: noindex`. Opening the order removes its retry record.
+
+**Known limitations.**
+
+- `/checkout/options` is cached by the CDN for up to 60 s (`s-maxage`): after a fee change a customer may see
+  `CART_CHANGED` until the cache expires. Fees change only with a deployment.
+- Two tabs checking out the same cart create two intents with different keys and can produce two orders; the
+  per-session limit bounds this. A server-side cart would be needed to prevent it.
+- A guest session that expires (7 days) before a pending retry turns the retry into `IDEMPOTENCY_KEY_REUSED`; the
+  order may exist but is no longer readable from this browser.
+- Next.js keeps a left page hidden (`Activity`) and runs its effects again when it is shown; the submission hook resets
+  its state on cleanup and rereads the record, so a returning visit never shows a stale "sending" or "created" state.
+
+**Tests.** Unit and component tests (Vitest) cover the request builder, response classification, retry buffer,
+submission hook (double submit, retries, 401, conflicts, reload recovery, unmount), checkout integration, result page
+and cross-tab cart sync. Browser E2E tests (Playwright, `apps/web/e2e`, `pnpm --filter web e2e`) run a production
+build of Next.js with NestJS against a separate local database `<db>_e2e_test` (created, migrated and seeded before the
+run, orders and sessions removed after it): pickup from a product card, courier, reload and Back, owner versus another
+browser session, cross-tab cart update, double submit, a lost 201, an unknown outcome resolved after a reload and
+`409 CART_CHANGED`. Chromium is the main engine; the `@smoke` scenario can also run in Firefox and WebKit with
+`E2E_ALL_BROWSERS=1`.
+
 ## Stages
 
 | # | Stage | Status |
@@ -579,5 +654,5 @@ local stack.
 | 4 | `GET /orders/:id`, access check | done (Preview verified) |
 | 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
-| 6b | Frontend: order submission, retries, order result page | — |
+| 6b | Frontend: order submission, retries, order result page | done locally (unit, component and Playwright E2E tests; Preview pending), see "Frontend: order submission and result page" |
 | 7 | Documentation | — |

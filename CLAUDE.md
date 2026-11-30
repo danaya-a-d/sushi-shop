@@ -59,7 +59,7 @@ Do not build these ahead of time; only avoid decisions that would block them.
 - `/about` — about page (part of the current frontend implementation)
 - `/products/[slug]` — individual product page
 - `/checkout` — checkout
-- `/order/result` — order result
+- `/orders/[id]` — order page (result after checkout; owner only, checked by the API)
 
 Do not introduce additional pages without discussing them first.
 
@@ -116,10 +116,9 @@ The UI follows an existing design reference.
 ## Current scope
 
 Implemented: homepage, catalog, product detail, about page, cart (CartDrawer) with price re-validation against the
-API, checkout form (client-side validation; order submission not connected yet).
+API, guest checkout with server-side orders (guest session, idempotency, safe retries) and the order page.
 
-Next: server-side orders (creation, guest access, idempotency), the complete checkout flow with the order result
-page, then the features listed in "Planned development".
+Next: stage 7 (documentation), then the features listed in "Planned development".
 
 ## Communication
 
