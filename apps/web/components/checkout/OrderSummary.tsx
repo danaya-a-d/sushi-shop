@@ -28,7 +28,7 @@ export function OrderSummary({ total, action, alert, status }: OrderSummaryProps
   return (
     // В DOM «Итого» стоит перед рекомендациями: так порядок Tab совпадает с desktop.
     // Mobile и tablet: order-last переносит полосу «Итого» вниз на всю ширину
-    <div className="border-t border-accent pt-5 pb-[30px] max-lg:order-last max-lg:-mx-5 max-lg:mt-[30px] max-lg:px-5 md:pb-[60px] lg:col-start-2 lg:row-start-2 lg:mt-[43px] lg:self-start lg:pt-[27px] lg:pb-0">
+    <div className="@container border-t border-accent pt-5 pb-[30px] max-lg:order-last max-lg:-mx-5 max-lg:mt-[30px] max-lg:px-5 md:pb-[60px] lg:col-start-2 lg:row-start-2 lg:mt-[43px] lg:self-start lg:pt-[27px] lg:pb-0">
       <h2 className="font-heading text-xl leading-[1.3] md:text-[32px]">Итого:</h2>
 
       {/* Промокод из макета: пока только отображение, как в корзине */}
@@ -55,15 +55,20 @@ export function OrderSummary({ total, action, alert, status }: OrderSummaryProps
         </p>
       </div>
 
-      <div className="mt-5 flex items-center justify-between gap-4 md:mt-[30px]">
-        <p className="text-xl font-medium whitespace-nowrap md:text-4xl">{total}</p>
+      {/* Сумма и кнопка в одну строку, а если блок для них узок (телефоны до ~359 px, колонка «Итого» на
+          небольших десктопах) — сумма над кнопкой во всю ширину. Порог — ширина блока (@container), а не сумма:
+          раскладка не меняется при смене количества. Пороги вмещают шестизначную сумму и кнопку (у md крупнее) */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 md:mt-[30px]">
+        <p className="text-xl font-medium whitespace-nowrap @max-[19.5rem]:basis-full md:text-4xl md:@max-[28rem]:basis-full">
+          {total}
+        </p>
         <Button
           type={action.onClick ? "button" : "submit"}
           onClick={action.onClick}
           disabled={action.disabled}
           aria-busy={action.busy || undefined}
           aria-describedby="checkout-demo-note"
-          className="disabled:opacity-50 disabled:hover:bg-primary"
+          className="disabled:opacity-50 disabled:hover:bg-primary @max-[19.5rem]:w-full md:@max-[28rem]:w-full"
         >
           {action.label}
         </Button>

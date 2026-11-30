@@ -156,7 +156,7 @@ export function CartDrawer() {
         </div>
 
         {isReady && lines.length > 0 && (
-          <div className="shrink-0 border-t border-accent px-5 pt-5 pb-[max(20px,env(safe-area-inset-bottom))] md:pt-8 md:pb-[max(32px,env(safe-area-inset-bottom))] lg:px-10 xl:px-[60px]">
+          <div className="@container shrink-0 border-t border-accent px-5 pt-5 pb-[max(20px,env(safe-area-inset-bottom))] md:pt-8 md:pb-[max(32px,env(safe-area-inset-bottom))] lg:px-10 xl:px-[60px]">
             <SectionTitle as="h2">
               Итого:
             </SectionTitle>
@@ -185,18 +185,21 @@ export function CartDrawer() {
               </p>
             </div>
 
-            <div className="mt-5 flex items-center justify-between gap-4 md:mt-6">
-              <p className="text-xl font-medium whitespace-nowrap md:text-4xl">
+            {/* Сумма и кнопка: в узком футере (телефоны до ~359 px) сумма над кнопкой во всю ширину, иначе в одну
+                строку. Порог — ширина футера (@container), а не сумма: раскладка не меняется при смене количества.
+                19.5rem (с md 28rem) вмещают шестизначную сумму и кнопку; flex-wrap — запас для ещё более длинной суммы */}
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 md:mt-6">
+              <p className="text-xl font-medium whitespace-nowrap @max-[19.5rem]:basis-full md:text-4xl md:@max-[28rem]:basis-full">
                 {totalKnown ? formatPrice(minorUnitsToMajor(totalMinorUnits)) : ""}
               </p>
               {/* Пока данные не проверены (или есть недоступные товары), вместо ссылки неактивная кнопка.
                   onClick={close}: на самой /checkout путь не меняется, и корзина сама не закроется */}
               {canCheckout ? (
-                <Button href="/checkout" onClick={close}>
+                <Button href="/checkout" onClick={close} className="@max-[19.5rem]:w-full md:@max-[28rem]:w-full">
                   Оформить заказ
                 </Button>
               ) : (
-                <Button disabled className="disabled:opacity-50 disabled:hover:bg-primary">
+                <Button disabled className="disabled:opacity-50 disabled:hover:bg-primary @max-[19.5rem]:w-full md:@max-[28rem]:w-full">
                   Оформить заказ
                 </Button>
               )}
