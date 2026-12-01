@@ -17,6 +17,7 @@
     "db:seed": "prisma db seed",
     "db:seed:demo": "tsx prisma/seed-demo.ts",
     "db:clean:demo": "tsx prisma/clean-demo.ts",
+    "db:purge:orders": "tsx prisma/purge-orders.ts",
     "db:studio": "prisma studio",
     "start": "nest start",
     "start:dev": "nest start --watch",
