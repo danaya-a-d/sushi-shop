@@ -51,3 +51,53 @@ export function saveCart(
     return false;
   }
 }
+
+/**
+ * Заказы, оформленные товары которых уже убраны из корзины. Хранится рядом с корзиной (localStorage),
+ * поэтому общий для всех вкладок: повторная обработка того же 201 (перезагрузка, повтор запроса,
+ * дубликат вкладки с копией sessionStorage) не вычтет товары второй раз.
+ */
+export const ORDERED_STORAGE_KEY = "sushi-shop:ordered:v1";
+const ORDERED_LIMIT = 20;
+/** Дольше гостевой сессии (7 дней) отметка не нужна: повтор после неё заказ уже не вернёт. */
+const ORDERED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+type OrderedEntry = { orderId: string; at: number };
+
+function readOrdered(storage: CartStorage, now: number): OrderedEntry[] {
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(ORDERED_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is OrderedEntry =>
+        typeof entry?.orderId === "string" &&
+        typeof entry?.at === "number" &&
+        entry.at <= now &&
+        now - entry.at <= ORDERED_TTL_MS,
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Право убрать из корзины товары заказа: true — впервые (отметка поставлена), false — уже убраны.
+ * Без доступного хранилища — true: корзина тогда живёт только в памяти страницы, а в её пределах
+ * ответ обрабатывается один раз (useOrderSubmission).
+ */
+export function claimOrderedCartRemoval(
+  orderId: string,
+  storage: CartStorage | null = getBrowserStorage(),
+  now: number = Date.now(),
+): boolean {
+  if (!storage) return true;
+  const entries = readOrdered(storage, now);
+  if (entries.some((entry) => entry.orderId === orderId)) return false;
+  try {
+    const next = [...entries, { orderId, at: now }].slice(-ORDERED_LIMIT);
+    storage.setItem(ORDERED_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // переполнено: отметка не сохранится, но вычесть товары всё равно нужно
+  }
+  return true;
+}

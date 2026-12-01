@@ -4,8 +4,9 @@
 
 A full-stack sushi ordering application: a Next.js storefront backed by a NestJS REST API and a PostgreSQL database,
 deployed as a single Vercel project with two services under one domain. It is a portfolio project in active
-development: the catalog, product pages and cart are fully working against the real API, while order submission is
-not implemented yet (see [Project status](#project-status)).
+development: the catalog, cart and guest checkout work end to end against the real API, from the cart to the order
+page (see [Project status](#project-status)). Orders are stored for real, but the shop is a demo: no restaurant
+fulfils them.
 
 ## Features
 
@@ -17,15 +18,23 @@ not implemented yet (see [Project status](#project-status)).
   products never silently end up in the total.
 - **Checkout form** built with React Hook Form and Zod: field validation, delivery (pickup / courier) and payment
   (cash / card on delivery) selection, address fields that depend on the delivery method, and a live total including
-  the delivery fee. The checkout currently runs in a **demo mode**: it validates the form but does not send orders.
+  the delivery fee from the API.
+- **Guest orders with safe retries**: the order is created on the server, which recalculates prices and the total.
+  Every submission carries an `Idempotency-Key`; a lost response or a page reload resends the same request and gets the
+  same order back, so double clicks and flaky networks never create duplicates. Errors (changed prices, unavailable
+  products, rate limits, an unreachable server) are explained in the form without losing the entered data.
+- **Order page** `/orders/[id]`, visible only in the browser that placed the order (guest session cookie checked by
+  the API), with server totals, statuses and the time in the restaurant's time zone.
 - **Money handled in KZT** (Kazakhstani tenge, `₸`). Amounts are stored as integers in minor units (1 ₸ = 100 tiyn)
   in PostgreSQL and in the API, and converted to tenge in a single place on the frontend, which avoids rounding errors.
 - **Resilient UI**: loading skeletons, error boundary, custom 404 page, explicit states for an unreachable API,
   unavailable products and empty results.
 - **Responsive layouts** for mobile, tablet and desktop, semantic HTML and accessible interactive elements (the cart
   is a native `<dialog>`).
-- **Tested**: 280+ frontend unit/component tests (Vitest, React Testing Library) and 150+ backend unit and API
-  end-to-end tests running against a real PostgreSQL test database.
+- **Tested**: 450+ frontend unit/component tests (Vitest, React Testing Library), 330+ backend unit and API
+  end-to-end tests against a real PostgreSQL test database, and browser end-to-end tests of the storefront and checkout
+  (Playwright) on a production build with the real API and a separate database. All of them run in GitHub Actions on
+  every push and pull request.
 
 ## Tech stack
 
@@ -34,8 +43,8 @@ not implemented yet (see [Project status](#project-status)).
 | Frontend | Next.js 16 (App Router, Server Components, Cache Components), React 19, TypeScript, Tailwind CSS v4, React Hook Form, Zod |
 | Backend | NestJS 12, Prisma 7 (`@prisma/adapter-pg`), PostgreSQL, TypeScript (ESM) |
 | Database | PostgreSQL 18 — local Docker Compose, [Neon](https://neon.com) in production |
-| Testing | Vitest, React Testing Library, Supertest API e2e tests |
-| Tooling | pnpm workspaces (monorepo), ESLint, oxlint, Docker Compose |
+| Testing | Vitest, React Testing Library, Supertest API e2e tests, Playwright browser e2e tests |
+| Tooling | pnpm workspaces (monorepo), ESLint, oxlint, Docker Compose, GitHub Actions |
 | Deployment | Vercel Services (Next.js + NestJS in one project and domain), Neon |
 
 ## Architecture
@@ -54,15 +63,20 @@ web (server components) ──► api, through a Vercel Service Binding
 
 - Server Components fetch catalog data from the API on the server; Client Components are used only where interactivity
   is needed (cart, filters, checkout form).
-- The browser calls the API on the same origin (`/api`), so no CORS is needed in production. Locally the API runs on
-  a separate port and CORS is limited to the configured frontend origin and `GET`/`HEAD`.
-- The API is read-only for now: `GET /categories`, `GET /products` (cursor pagination), `GET /products/:slug`,
-  `GET /products/:slug/related`, `GET /products/by-ids` (cart price check). Responses are validated on the frontend
-  with Zod schemas.
+- The browser always calls the API on the same origin under `/api`, so it needs no CORS. On Vercel `vercel.json`
+  routes `/api/*` to the `api` service; locally a Next.js rewrite (`next.config.ts`, outside Vercel only) proxies
+  `/api/*` to `API_URL` without changing the path, and NestJS runs with `API_PREFIX=/api`. Paths, the guest session
+  cookie (`Path=/api`) and `Location` headers are the same in both environments.
+- Catalog API: `GET /categories`, `GET /products` (cursor pagination), `GET /products/:slug`,
+  `GET /products/:slug/related`, `GET /products/by-ids` (cart price check). Checkout and orders:
+  `GET /checkout/options`, `POST /guest-session`, `POST /orders`, `GET /orders/:id` (see
+  [`docs/orders-architecture.md`](docs/orders-architecture.md)). Responses are validated on the frontend with Zod
+  schemas.
 - Business logic (cart totals, delivery fee, money conversion, API mapping) lives in plain TypeScript modules, separate
   from presentation components.
-- The database schema already contains order models (with CHECK constraints for money and address rules), prepared for
-  the order flow described below.
+- Orders are created in one database transaction with idempotency, a per-session rate limit and CHECK constraints
+  for money and address rules; the browser sends them itself (same origin), so the guest cookie and the WAF limit work
+  per customer.
 
 ## Project status
 
@@ -71,22 +85,35 @@ web (server components) ──► api, through a Vercel Service Binding
 - Homepage, catalog, product pages, about page, custom 404.
 - Catalog API with filtering and cursor pagination; real data from PostgreSQL.
 - Cart with price/availability re-validation; checkout form with validation.
+- Guest checkout: server-side order creation, idempotent retries, order page for the owner.
 - Vercel Services deployment (Next.js + NestJS under one domain) with Neon.
 - KZT money model, versioned Prisma migrations, repeatable seed scripts.
+- CI on every push and pull request: lint, type checks, migrations on a clean database, unit, API e2e and browser e2e
+  tests, builds.
 
 **In development**
 
-- Server-side order creation and storage (endpoint, validation and price recalculation on the server).
-- A complete checkout flow with an order result page.
-- Test payment integration.
+- Production readiness (stage 7): the rollout of the server-side orders to Production follows a runbook in
+  [`docs/orders-architecture.md`](docs/orders-architecture.md).
 
 **Known limitations**
 
-- Checkout does not submit orders: after the form validates, a notice says it works in demo mode, and the cart is kept.
+- The shop is a demo: placed orders are stored as test orders and nobody prepares or delivers them; the checkout and
+  the order page say so. Test orders are kept for 30 days and deleted manually (see
+  [Demo orders and personal data](#demo-orders-and-personal-data)).
 - The promo-code field is shown but inactive, and "pay by card on the website" is not offered yet.
+- The pickup address and opening hours are not configured yet (the order page says "Самовывоз из ресторана").
 - Next.js image optimization is temporarily disabled (`images.unoptimized`), because `/_next/image` does not work under
   Vercel Services Beta yet; images are served as-is.
-- Authentication and an admin area are out of scope for the MVP.
+
+**Planned** (in this order)
+
+1. Test online payment: a payment provider sandbox, webhooks confirmed on the server, payment status separate from
+   the order status.
+2. Customer registration and sign-in, with guest checkout still available; an account with order history, including
+   linking earlier guest orders.
+3. Admin panel: products and availability, orders and statuses, users, role-based access.
+4. Final testing and polish.
 
 ## Running locally
 
@@ -98,9 +125,11 @@ pnpm install
 
 Copy the env examples (no secrets are committed):
 
-- root `.env.example` → `.env` (database, API, `WEB_ORIGINS` — the frontend origin allowed by CORS);
-- `apps/web/.env.example` → `apps/web/.env.local` (`API_URL` for server requests, `NEXT_PUBLIC_API_URL` for the
-  browser; the public one ends up in the client bundle, so never put secrets in it).
+- root `.env.example` → `.env` (database; API: `WEB_ORIGINS` — the frontend origin allowed to send mutating
+  requests, `API_PREFIX=/api`);
+- `apps/web/.env.example` → `apps/web/.env.local` (`API_URL` — the API address for server requests and the `/api`
+  rewrite, `API_PREFIX=/api`). Nothing API-related is baked into the client bundle: the browser uses the relative
+  `/api`.
 
 Start PostgreSQL, apply migrations, seed the catalog and run both apps:
 
@@ -122,12 +151,27 @@ pnpm --filter api db:clean:demo     # remove only the demo products
 
 ### Checks
 
+The same checks run in GitHub Actions on every push and pull request
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), each job with its own PostgreSQL container: migrations are
+applied to a clean database and checked against `schema.prisma` before the tests.
+
 ```bash
-pnpm --filter web lint && pnpm --filter web test
-pnpm --filter api lint && pnpm --filter api test
+pnpm --filter web lint && pnpm --filter web typecheck && pnpm --filter web test
+pnpm --filter api lint && pnpm --filter api typecheck && pnpm --filter api test
 pnpm --filter api test:e2e          # needs the local PostgreSQL; uses a separate `*_test` database
 pnpm --filter web build && pnpm --filter api build
 ```
+
+Browser end-to-end tests (Playwright) build and start the real apps on ports 3000/3001, so stop `pnpm dev` first:
+
+```bash
+pnpm --filter web exec playwright install chromium   # once: the browser for Playwright
+pnpm --filter web e2e                                # needs the local PostgreSQL (pnpm db:up)
+```
+
+They use their own database `<DATABASE_URL name>_e2e_test` (created, migrated and seeded before the run; orders and
+sessions are removed after it), never the working database. `E2E_ALL_BROWSERS=1` also runs the smoke scenario in
+Firefox and WebKit (install them with `playwright install firefox webkit`).
 
 ## Data and currency
 
@@ -135,12 +179,29 @@ Prices in the seed data are whole tenge and are stored in minor units (`priceMin
 scripts are idempotent (upserts) and never run automatically on deployment. The database safeguards (CHECK
 constraints) are described in `apps/api/prisma/schema.prisma`.
 
+## Demo orders and personal data
+
+Orders contain a name, a phone number and, for courier delivery, an address. A note under the checkout button says
+that the project is a demo and orders are not fulfilled. The retention period is 30 days, and the owner deletes older
+orders manually: there is no schedule, so an order may stay longer than 30 days until the next cleanup.
+
+```bash
+pnpm --filter api db:purge:orders            # preview: counts only, nothing is changed
+pnpm --filter api db:purge:orders --apply    # delete unpaid orders older than 30 days and expired empty guest sessions
+```
+
+`--older-than-days=N` changes the limit. Only orders without money involved are deleted (payment on delivery, payment
+status `UNPAID`), so paid and online-payment orders are never removed by it. The command prints only the database host
+and name and the counts. Details:
+[`docs/orders-architecture.md`](docs/orders-architecture.md), "Personal data and demo orders".
+
 ## Deployment (Vercel Services)
 
 The site is **one Vercel project with two services** (see [`vercel.json`](vercel.json)): `web` (`apps/web`, Next.js)
 and `api` (`apps/api`, NestJS), sharing one public domain. Vercel Services does not strip the `/api` prefix, so on
-Vercel the API serves its routes under `/api` (`API_PREFIX=/api`); locally nothing changes and it serves `/products`
-on `http://localhost:3001`.
+Vercel the API serves its routes under `/api` (`API_PREFIX=/api`). Locally it uses the same prefix
+(`http://localhost:3001/api/products`) and the browser reaches it through the Next.js rewrite, so the public paths
+match.
 
 Notes from running NestJS on Vercel Services:
 
@@ -154,10 +215,13 @@ Notes from running NestJS on Vercel Services:
 
 | Variable | Value | Used by |
 | --- | --- | --- |
-| `DATABASE_URL` | Neon connection string with `sslmode=require` (the *pooled* host is recommended for serverless) | `api`; also needed at build time for `prisma generate` |
+| `DATABASE_URL` | Neon connection string, *pooled* host, `sslmode=verify-full` (see [`docs/orders-architecture.md`](docs/orders-architecture.md), "Connection strings") | `api`; also needed at build time for `prisma generate` |
 | `API_PREFIX` | `/api` | `api` (route prefix) and `web` (server requests) |
-| `NEXT_PUBLIC_API_URL` | `/api` | `web` browser code (same origin, no CORS); baked in at build time |
 | `ENABLE_EXPERIMENTAL_COREPACK` | `1` | build (uses the pinned `pnpm@12.11.2`) |
+
+`NEXT_PUBLIC_API_URL` is no longer read: browser code always uses the relative `/api`, because the guest session
+cookie is bound to `Path=/api` and another address would silently break it. The variable can be removed from the
+project settings.
 
 `API_URL` is provided by the **Service Binding** declared in `vercel.json` (do not set it by hand). It exists only at
 runtime, so product pages that cannot be pre-rendered at build time are rendered on the first request and then cached.
@@ -179,7 +243,7 @@ curl https://<domain>/api/categories
 curl "https://<domain>/api/products?limit=2"
 ```
 
-Then open `/`, `/catalog` ("Show more"), a product page and the cart. Preview deployments use the same settings: the
+Then open `/`, `/catalog` ("Show more"), a product page, the cart and `/checkout`. Preview deployments use the same settings: the
 browser calls `/api` on the preview's own domain and the server reaches that preview's API through the binding.
 
 ## Development workflow

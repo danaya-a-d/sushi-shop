@@ -4,7 +4,7 @@ import { BadRequestException } from '@nestjs/common';
 export const MAX_PRODUCT_IDS = 50;
 
 // Допустимые символы id: сейчас это '1'…'8', позже возможны uuid/slug-подобные значения
-const PRODUCT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export const PRODUCT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
  * Разбирает `?ids=1,2,3` в список уникальных id в порядке первого появления.

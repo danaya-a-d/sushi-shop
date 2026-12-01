@@ -1,0 +1,121 @@
+# Проверки на каждый push, pull request и ручной запуск: lint, типы, unit-тесты и сборка обоих приложений,
+# e2e-тесты API и браузерные E2E-тесты (Playwright). Базы данных — только PostgreSQL в контейнере job:
+# ни Neon, ни Vercel, ни секреты не нужны. Тестовые наборы сами создают отдельные БД *_test и *_e2e_test
+# от DATABASE_URL, проверяют их имена и применяют к ним миграции (prisma migrate deploy).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Новый push в ту же ветку (или в тот же pull request) отменяет устаревший прогон
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Учебные значения локального контейнера, не секрет; в репозиторий .env не попадает
+  DATABASE_URL: postgresql://sushi:sushi@localhost:5432/sushi_shop
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  api:
+    name: API (lint, types, unit, e2e, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: sushi
+          POSTGRES_PASSWORD: sushi
+          POSTGRES_DB: sushi_shop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sushi -d sushi_shop"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter api db:generate
+      # Миграции на чистой PostgreSQL контейнера, затем сверка: схема Prisma совпадает с результатом миграций
+      # (exit code 2, если для изменения схемы забыли создать миграцию)
+      - name: Apply migrations to the clean database
+        run: pnpm --filter api db:deploy
+      - name: Check the schema matches the migrations
+        run: pnpm --filter api exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+      - run: pnpm --filter api lint
+      - run: pnpm --filter api typecheck
+      - run: pnpm --filter api test
+      - run: pnpm --filter api test:e2e
+      - run: pnpm --filter api build
+
+  web:
+    name: Web (lint, types, unit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # next.config.ts требует адрес API вне Vercel (rewrite /api); сам API этим проверкам не нужен
+      API_URL: http://localhost:3001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter web lint
+      - run: pnpm --filter web typecheck
+      - run: pnpm --filter web test
+
+  e2e:
+    name: Browser E2E (Playwright, Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: sushi
+          POSTGRES_PASSWORD: sushi
+          POSTGRES_DB: sushi_shop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sushi -d sushi_shop"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter api db:generate
+      - run: pnpm --filter web exec playwright install --with-deps chromium
+      # Playwright сам поднимает API (готовит БД *_e2e_test) и production-сборку Next.js, затем очищает БД
+      - run: pnpm --filter web e2e
+      # В CI отчёт выводится списком; при падении сохраняются трассировки и скриншоты (trace: retain-on-failure)
+      - name: Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: apps/web/test-results/
+          retention-days: 7

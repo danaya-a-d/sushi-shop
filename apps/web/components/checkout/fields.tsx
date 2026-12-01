@@ -10,7 +10,7 @@ import { type ComponentPropsWithRef, type ReactNode, useId } from "react";
 // Радиус не входит в общую часть: две конфликтующие утилиты (rounded-full и rounded-3xl) в одном
 // className побеждают не по порядку записи, а по порядку в сгенерированном CSS.
 const fieldBase =
-  "w-full border bg-lime px-5 text-base text-ink placeholder:text-ink/70 md:text-2xl lg:max-xl:text-xl";
+  "w-full border bg-lime px-5 text-base text-ink placeholder:text-ink/70 md:text-2xl lg:max-xl:text-xl disabled:opacity-60";
 const fieldBorder = "border-primary";
 const fieldBorderInvalid = "border-error";
 
@@ -75,7 +75,7 @@ export function TextAreaField({
   );
 }
 
-function FieldError({ id, children }: { id: string; children: ReactNode }) {
+export function FieldError({ id, children }: { id: string; children: ReactNode }) {
   return (
     <p id={id} className="mt-2 px-5 text-sm leading-[1.3] text-error md:text-base">
       {children}

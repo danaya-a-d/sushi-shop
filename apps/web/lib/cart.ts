@@ -25,6 +25,8 @@ export type CartAction =
   | { type: "decrement"; productId: string }
   | { type: "remove"; productId: string }
   | { type: "clear" }
+  /** Убрать оформленные количества (после создания заказа): добавленное позже остаётся */
+  | { type: "subtract"; items: readonly CartLine[] }
   | { type: "hydrate"; state: CartState };
 
 export const emptyCart: CartState = { items: [] };
@@ -73,6 +75,29 @@ function decrease(state: CartState, productId: string): CartState {
   };
 }
 
+/**
+ * Вычитает количества из корзины; позиция, у которой ничего не осталось, удаляется. Товары, которых
+ * в корзине уже нет, пропускаются. Если менять нечего, возвращается тот же объект.
+ */
+function subtract(state: CartState, ordered: readonly CartLine[]): CartState {
+  const orderedById = new Map<string, number>();
+  for (const { productId, quantity } of ordered) {
+    orderedById.set(productId, (orderedById.get(productId) ?? 0) + quantity);
+  }
+  let changed = false;
+  const items: CartLine[] = [];
+  for (const item of state.items) {
+    const minus = orderedById.get(item.productId) ?? 0;
+    if (minus <= 0) {
+      items.push(item);
+      continue;
+    }
+    changed = true;
+    if (item.quantity > minus) items.push({ ...item, quantity: item.quantity - minus });
+  }
+  return changed ? { items } : state;
+}
+
 function remove(state: CartState, productId: string): CartState {
   if (!state.items.some((item) => item.productId === productId)) return state;
   return { items: state.items.filter((item) => item.productId !== productId) };
@@ -94,6 +119,8 @@ export function cartReducer(state: CartState, action: CartAction): CartState {
       return remove(state, action.productId);
     case "clear":
       return state.items.length === 0 ? state : emptyCart;
+    case "subtract":
+      return subtract(state, action.items);
     case "hydrate":
       return action.state;
   }
@@ -105,15 +132,15 @@ export function getCartCount(state: CartState): number {
 }
 
 /**
- * Итог по ценам из lookup; товары, которых там нет (не загружены, недоступны), не учитываются.
- * Суммирование в целых минимальных единицах (тиынах), чтобы дробные цены не копили ошибку округления.
+ * Итог в целых тиынах по ценам из lookup; товары, которых там нет (не загружены, недоступны),
+ * не учитываются. Целые числа: дробные цены не копят ошибку округления, а итог заказа
+ * (товары + доставка) считается и сверяется с сервером в тех же единицах.
  */
-export function getCartTotal(state: CartState, lookup: ProductLookup): number {
-  const minorUnits = state.items.reduce((sum, item) => {
+export function getCartTotalMinorUnits(state: CartState, lookup: ProductLookup): number {
+  return state.items.reduce((sum, item) => {
     const product = lookup(item.productId);
     return product ? sum + majorToMinorUnits(product.price) * item.quantity : sum;
   }, 0);
-  return minorUnits / 100;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

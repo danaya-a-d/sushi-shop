@@ -1,12 +1,17 @@
+import type { CheckoutOptions } from "@/lib/checkout-options";
 import type { Product, ProductsPage } from "@/types/product";
-import { getJson, normalizeBaseUrl } from "./http";
-import { toProduct, toProductsPage } from "./mappers";
+import { getJson } from "./http";
+import { toCheckoutOptions, toProduct, toProductsPage } from "./mappers";
 import { CATALOG_PAGE_SIZE, type ProductsQuery, productsPath } from "./paths";
-import { apiProductsByIdsSchema, apiProductsPageSchema } from "./types";
+import { apiCheckoutOptionsSchema, apiProductsByIdsSchema, apiProductsPageSchema } from "./types";
 
-// Браузерный клиент (используется CartProvider). Ходит в NestJS напрямую по публичному адресу
-// NEXT_PUBLIC_API_URL; сервер должен разрешать origin сайта через CORS (WEB_ORIGINS в API).
-// Секретов здесь нет и быть не должно: значение попадает в клиентский bundle.
+// Браузерный клиент (корзина, каталог, checkout). Браузер всегда обращается к API на своём origin по /api:
+// на Vercel этот путь направляет в сервис api vercel.json, локально — rewrite в next.config.ts.
+// Это контракт, а не настройка: cookie гостевой сессии выставляется с Path=/api
+// (apps/api/src/guest-session/guest-session-cookie.ts), и с другим адресом браузер её не отправит.
+
+/** Публичный путь API для запросов из браузера. */
+export const BROWSER_API_BASE = "/api";
 
 /** Должно совпадать с MAX_PRODUCT_IDS в apps/api/src/catalog/parse-product-ids.ts */
 export const MAX_IDS_PER_REQUEST = 50;
@@ -20,11 +25,6 @@ export type ProductsByIds = {
 };
 
 export type FetchProductsByIds = (ids: readonly string[]) => Promise<ProductsByIds>;
-
-function getBrowserApiUrl(): string {
-  // Обращение именно к process.env.NEXT_PUBLIC_*: Next подставляет значение при сборке
-  return normalizeBaseUrl(process.env.NEXT_PUBLIC_API_URL, "NEXT_PUBLIC_API_URL");
-}
 
 async function fetchChunk(
   ids: readonly string[],
@@ -54,7 +54,7 @@ export function createFetchProductsByIds(options?: {
     const unique = [...new Set(ids)];
     if (unique.length === 0) return { available: [], unavailable: [], missing: [] };
 
-    const baseUrl = options?.baseUrl ?? getBrowserApiUrl();
+    const baseUrl = options?.baseUrl ?? BROWSER_API_BASE;
     const chunks: string[][] = [];
     for (let i = 0; i < unique.length; i += MAX_IDS_PER_REQUEST) {
       chunks.push(unique.slice(i, i + MAX_IDS_PER_REQUEST));
@@ -85,7 +85,7 @@ export function createFetchProductsPage(options?: {
 }): FetchProductsPage {
   return async ({ signal, ...query }) => {
     const data = await getJson(apiProductsPageSchema, {
-      baseUrl: options?.baseUrl ?? getBrowserApiUrl(),
+      baseUrl: options?.baseUrl ?? BROWSER_API_BASE,
       path: productsPath({ limit: CATALOG_PAGE_SIZE, ...query }),
       init: { cache: "no-store", signal },
       fetchImpl: options?.fetchImpl,
@@ -95,3 +95,27 @@ export function createFetchProductsPage(options?: {
 }
 
 export const fetchProductsPage: FetchProductsPage = (query) => createFetchProductsPage()(query);
+
+export type FetchCheckoutOptions = (request?: { signal?: AbortSignal }) => Promise<CheckoutOptions>;
+
+/**
+ * Условия оформления (тарифы, способы, лимит) для checkout. Браузерный HTTP-кэш не используется:
+ * тариф должен быть тем, по которому сервер посчитает заказ.
+ */
+export function createFetchCheckoutOptions(options?: {
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+}): FetchCheckoutOptions {
+  return async ({ signal } = {}) => {
+    const data = await getJson(apiCheckoutOptionsSchema, {
+      baseUrl: options?.baseUrl ?? BROWSER_API_BASE,
+      path: "/checkout/options",
+      init: { cache: "no-store", signal },
+      fetchImpl: options?.fetchImpl,
+    });
+    return toCheckoutOptions(data);
+  };
+}
+
+export const fetchCheckoutOptions: FetchCheckoutOptions = (request) =>
+  createFetchCheckoutOptions()(request);

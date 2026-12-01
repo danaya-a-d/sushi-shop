@@ -1,4 +1,4 @@
-import { type CartState, getCartTotal } from "@/lib/cart";
+import { type CartState, getCartTotalMinorUnits } from "@/lib/cart";
 import type { Product } from "@/types/product";
 
 // Справочник товаров корзины: что API сообщил о товарах, лежащих в корзине. Чистая логика без
@@ -173,8 +173,8 @@ export type CartSummary = {
   status: CartStatus;
   /** Есть отключённые или удалённые товары */
   hasUnavailable: boolean;
-  /** Сумма доступных позиций по данным справочника, ₸ */
-  total: number;
+  /** Сумма доступных позиций по данным справочника, тиыны (в тенге для экрана — minorUnitsToMajor) */
+  totalMinorUnits: number;
   /**
    * true, только когда все позиции проверены API и сейчас ничего не перепроверяется.
    * Итоговой (на которую можно полагаться при оформлении) сумма считается именно тогда.
@@ -196,7 +196,7 @@ export function selectSummary(
   registry: ProductRegistry,
 ): CartSummary {
   const hasUnavailable = lines.some((line) => line.status === "unavailable");
-  const total = getCartTotal(cart, (id) => {
+  const totalMinorUnits = getCartTotalMinorUnits(cart, (id) => {
     const entry = registry.entries[id];
     return entry?.kind === "available" ? entry.product : undefined;
   });
@@ -221,7 +221,7 @@ export function selectSummary(
   return {
     status,
     hasUnavailable,
-    total,
+    totalMinorUnits,
     totalReliable: status === "ready",
     totalKnown: isReady && lines.every((line) => line.status === "ok" || line.status === "unavailable"),
     canCheckout: status === "ready" && !hasUnavailable && lines.length > 0,

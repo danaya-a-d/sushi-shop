@@ -34,8 +34,8 @@ export function CartLineItem({ line, onIncrement, onDecrement, onRemove }: CartL
 
   if (line.status === "loading") {
     return (
-      <li aria-hidden="true" className="flex gap-5">
-        <div className="h-[97px] w-[116px] shrink-0 animate-pulse rounded-[30px] bg-lime md:h-[164px] md:w-[191px] md:rounded-[100px]" />
+      <li aria-hidden="true" className="flex gap-4 md:gap-5">
+        <div className="h-[88px] w-[105px] shrink-0 animate-pulse rounded-[30px] bg-lime md:h-[164px] md:w-[191px] md:rounded-[100px]" />
         <div className="flex-1 space-y-3 pt-1">
           <div className="h-5 w-2/3 animate-pulse rounded-full bg-lavender md:h-8" />
           <div className="h-4 w-1/4 animate-pulse rounded-full bg-lavender" />
@@ -50,9 +50,9 @@ export function CartLineItem({ line, onIncrement, onDecrement, onRemove }: CartL
   return (
     <li
       data-line-status={line.status}
-      className="flex gap-5"
+      className="flex gap-4 md:gap-5"
     >
-      <div className="grid h-[97px] w-[116px] shrink-0 place-items-center rounded-[30px] bg-lime/50 md:h-[164px] md:w-[191px] md:rounded-[100px]" />
+      <div className="grid h-[88px] w-[105px] shrink-0 place-items-center rounded-[30px] bg-lime/50 md:h-[164px] md:w-[191px] md:rounded-[100px]" />
       <div className="grid min-w-0 flex-1 grid-cols-[1fr_auto] content-start gap-x-3 gap-y-1">
         <div>
           <p className="font-heading text-base leading-[1.3] md:text-2xl">{text}</p>

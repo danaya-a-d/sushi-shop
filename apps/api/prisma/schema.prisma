@@ -78,15 +78,43 @@ model Product {
   @@index([isActive, sortOrder])
 }
 
+/// Гостевая сессия: доказывает владение заказами без аккаунта. Браузер хранит случайный токен
+/// в HttpOnly-cookie, в БД только его SHA-256, поэтому утечка таблицы не даёт доступа к заказам.
+///
+/// Истечение срока не удаляет запись: просроченная сессия просто перестаёт приниматься.
+/// Политика очистки и хранения будет определена вместе с аккаунтами; до тех пор сессию
+/// с заказами удалить нельзя (onDelete: Restrict у Order.guestSession).
+///
+/// CHECK: tokenHash — 64 hex-символа в нижнем регистре; expiresAt > createdAt.
+model GuestSession {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  tokenHash String   @unique @db.Char(64)
+  createdAt DateTime @default(now())
+  /// Создание + 7 дней; успешный заказ продлевает срок
+  expiresAt DateTime
+  orders    Order[]
+
+  @@index([expiresAt])
+}
+
 /// Идентификатор и номер заказа не являются секретом и сами по себе не дают доступа к персональным данным:
-/// публичного просмотра заказа без авторизации нет (будущий API должен проверять отдельное право доступа).
+/// заказ читает только его владелец (гостевая сессия, позже пользователь), остальным — 404.
 ///
 /// CHECK: суммы >= 0; totalMinorUnits = subtotalMinorUnits + deliveryFeeMinorUnits;
-/// currency из трёх заглавных букв; при COURIER улица и дом заполнены (не пустые).
+/// currency из трёх заглавных букв; при COURIER улица и дом заполнены (не пустые);
+/// владелец указан (guestSessionId NOT NULL; с аккаунтами станет «гость или пользователь»);
+/// requestFingerprint — 64 hex-символа в нижнем регистре.
 model Order {
   id                    String         @id @default(uuid(7)) @db.Uuid
   /// Читаемый номер для клиента и оператора
   number                Int            @unique @default(autoincrement())
+  /// Владелец-гость. Nullable в схеме ради будущих заказов пользователей, обязательность задаёт CHECK
+  guestSessionId        String?        @db.Uuid
+  guestSession          GuestSession?  @relation(fields: [guestSessionId], references: [id], onDelete: Restrict)
+  /// Idempotency-Key запроса создания: повтор с тем же ключом возвращает этот заказ
+  idempotencyKey        String         @unique @db.Uuid
+  /// SHA-256 канонизированного тела запроса: тот же ключ с другим телом отклоняется
+  requestFingerprint    String         @db.Char(64)
   customerName          String         @db.VarChar(100)
   customerPhone         String         @db.VarChar(30)
   deliveryMethod        DeliveryMethod
@@ -111,6 +139,8 @@ model Order {
 
   @@index([createdAt])
   @@index([status])
+  /// Лимит заказов гостевой сессии за последние минуты
+  @@index([guestSessionId, createdAt])
 }
 
 /// Позиция заказа со снимком данных товара на момент покупки.

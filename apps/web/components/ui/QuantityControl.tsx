@@ -4,6 +4,12 @@ type Size = "l" | "s";
 
 type QuantityControlProps = {
   quantity: number;
+  /**
+   * Нижний предел: при достижении «−» неактивен. 0 (по умолчанию): «−» с 1 шт убирает товар из корзины
+   * (каталог и страница товара, где нет отдельной кнопки удаления). 1: корзина и checkout, где позиция
+   * удаляется только своей кнопкой.
+   */
+  min?: 0 | 1;
   /** Верхний предел: при достижении «+» неактивен */
   max: number;
   /** Нужен для подписей кнопок: «Уменьшить количество: …» */
@@ -44,11 +50,13 @@ const stepBase =
 
 /**
  * Только отображение: количество и кнопки «−» / «+». Своего состояния и
- * правил корзины нет, всё приходит пропсами. «+» при max остаётся в фокусной
- * цепочке (aria-disabled, а не disabled), чтобы не терять клавиатурный фокус.
+ * правил корзины нет, всё приходит пропсами. «−» при min и «+» при max неактивны, но остаются
+ * в фокусной цепочке (aria-disabled, а не disabled): иначе фокус с только что нажатой кнопки
+ * пропал бы со страницы. Скринридер озвучивает такую кнопку как недоступную.
  */
 export function QuantityControl({
   quantity,
+  min = 0,
   max,
   productName,
   onDecrement,
@@ -58,6 +66,7 @@ export function QuantityControl({
   incrementRef,
 }: QuantityControlProps) {
   const s = sizes[size];
+  const atMin = quantity <= min;
   const atMax = quantity >= max;
 
   return (
@@ -69,8 +78,11 @@ export function QuantityControl({
       <button
         type="button"
         aria-label={`Уменьшить количество: ${productName}`}
-        onClick={onDecrement}
-        className={`${stepBase} ${s.step} rounded-l-full hover:bg-lavender`}
+        aria-disabled={atMin}
+        onClick={() => {
+          if (!atMin) onDecrement();
+        }}
+        className={`${stepBase} ${s.step} rounded-l-full ${atMin ? "" : "hover:bg-lavender"}`}
       >
         <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true" className={s.icon}>
           <path d="M1.5 7h11" />

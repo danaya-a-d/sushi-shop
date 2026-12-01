@@ -217,7 +217,9 @@ body {
   font-family: var(--font-sans);
 }
 
-:focus-visible {
+/* tabindex="-1" — цели программного фокуса (заголовок после смены содержимого): с клавиатуры их не выбирают,
+   рамка там только мешает и перебила бы outline-none, потому что это правило вне слоёв Tailwind */
+:focus-visible:not([tabindex="-1"]) {
   outline: 2px solid var(--color-primary-focus);
   outline-offset: 3px;
 }

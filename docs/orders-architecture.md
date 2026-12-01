@@ -1,0 +1,748 @@
+# Orders: architecture decisions
+
+Approved design for server-side orders, guest access and checkout options. Implementation goes in stages; this file
+records the decisions so that later stages follow them. Status per stage is at the end.
+
+## Endpoints
+
+All paths are served under `/api` (`API_PREFIX=/api`), on Vercel and locally. Locally the browser reaches them through
+the Next.js rewrite of `/api/*` to `API_URL`, which keeps the path, so cookies and `Location` match Vercel.
+
+| Method and path | Purpose | Responses |
+| --- | --- | --- |
+| `GET /checkout/options` | delivery fees, payment methods, currency, order total limit | 200 |
+| `POST /guest-session` | ensure a guest session: create one or confirm the current one, set the cookie | 204 |
+| `POST /orders` | create an order (guest session cookie and `Idempotency-Key` required) | 201, 400, 401, 403, 409, 413, 415, 422, 429, 503 |
+| `GET /orders/:id` | read an order owned by the current viewer | 200, 404 |
+
+## Error format
+
+Every error response from the API has one shape:
+
+```json
+{ "statusCode": 409, "code": "CART_CHANGED", "message": "…", "errors": [], "details": {} }
+```
+
+`errors` (field errors, `{ path, message }`) and `details` (machine-readable context, e.g. unavailable products) are
+optional. 5xx responses never contain internal details; the cause is logged on the server without request bodies or
+personal data.
+
+**Logging database errors.** Prisma and PostgreSQL error texts can contain request values: PostgreSQL puts the whole
+row into `detail` on a CHECK violation ("Failing row contains (…, name, phone, …)"), and Prisma prints query arguments
+on validation errors. For such errors the log keeps only the error class, the Prisma code, the SQLSTATE, the model,
+the constraint name and the stack frames (`apps/api/src/common/error-log.ts`). Errors raised by our own code are
+logged in full.
+
+## `POST /orders` contract
+
+```
+POST /api/orders
+Cookie: sushi_guest=<token>          required
+Idempotency-Key: <UUID>              required
+Content-Type: application/json
+```
+
+```json
+{
+  "customer": { "name": "Айгерим Сапарова", "phone": "+7 701 123-45-67" },
+  "delivery": {
+    "method": "courier",
+    "address": { "street": "Абая", "house": "10", "apartment": "5", "floor": null, "intercom": null }
+  },
+  "paymentMethod": "card_on_delivery",
+  "comment": "Без васаби",
+  "items": [{ "productId": "3", "quantity": 2 }],
+  "expectedTotalMinorUnits": 970000
+}
+```
+
+- Objects are strict: unknown fields (prices, totals, statuses) are rejected with 400.
+- `delivery.method` is `pickup` (no `address` allowed) or `courier` (`street` and `house` required).
+- Strings are trimmed. Empty optional strings mean `null`. Lengths are limited to the database columns. Control
+  characters are rejected; only `comment` may contain line breaks.
+- `items`: 1–50 positions, unique `productId`, `quantity` an integer from 1 to 99.
+- The phone number is stored as entered (after trimming). Normalization is decided together with accounts.
+
+Response `201`, `Cache-Control: no-store`, `Set-Cookie` with the session cookie:
+
+```json
+{
+  "id": "0193…", "number": 42, "status": "new", "paymentStatus": "unpaid",
+  "createdAt": "2026-11-27T10:00:00.000Z", "currency": "KZT",
+  "customer": { "name": "…", "phone": "…" },
+  "delivery": { "method": "courier", "address": { "street": "…", "house": "…", "apartment": null, "floor": null, "intercom": null } },
+  "paymentMethod": "card_on_delivery", "comment": "…",
+  "items": [{ "productId": "3", "name": "…", "weightGrams": 250, "unitPriceMinorUnits": 450000, "quantity": 2, "lineTotalMinorUnits": 900000 }],
+  "subtotalMinorUnits": 900000, "deliveryFeeMinorUnits": 70000, "totalMinorUnits": 970000
+}
+```
+
+A replay returns the same order (its current state) with `Idempotent-Replayed: true`. Both the first response and
+the replay carry `Location: /api/orders/{id}`, pointing at the same resource. `productId` becomes `null` if the
+product is later deleted; the item snapshot stays.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_IDEMPOTENCY_KEY` | header missing or not a UUID |
+| 400 | `VALIDATION_FAILED` | body does not match the contract; `errors` lists one error per field path, without values |
+| 401 | `GUEST_SESSION_REQUIRED` | cookie missing, malformed, unknown or expired (not distinguished); call `POST /guest-session` and retry with the same key |
+| 403, 413, 415 | `FORBIDDEN_ORIGIN`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE` | request guards, before the body is read |
+| 409 | `PRODUCTS_UNAVAILABLE` | a product is missing or inactive; `details.productIds` (ids from the request only) |
+| 409 | `CART_CHANGED` | the server total differs from `expectedTotalMinorUnits`; `details.totalMinorUnits` |
+| 422 | `ORDER_TOTAL_LIMIT_EXCEEDED` | total above the limit from `/checkout/options`; `details.maxTotalMinorUnits` |
+| 422 | `IDEMPOTENCY_KEY_REUSED` | the key belongs to a different request or owner |
+| 429 | `ORDER_RATE_LIMITED` | more than 5 orders of the session in 10 minutes; `Retry-After` |
+| 503 | `SERVICE_UNAVAILABLE` | temporary database failure, nothing was created; `Retry-After: 1`, retry with the same key |
+
+**Processing order.** Checks that need no database come first: the cookie format (401), the key (400), the body
+(400). Then a single transaction (READ COMMITTED) runs:
+
+1. lock the guest session row (`SELECT … FOR UPDATE`); missing or expired → 401;
+2. look up the order by key: replay, or 422;
+3. per-session limit;
+4. read the products (no locks: the price is fixed at the moment it is read);
+5. compute the total; then check the limit and `expectedTotalMinorUnits`;
+6. create the order with item snapshots: `status = NEW`, `paymentStatus = UNPAID`, `createdAt` from the application
+   clock (the same clock as the session expiry and the limit window);
+7. extend the session to 7 days from now.
+
+**Time limits.** No request waits indefinitely:
+- one lock acquisition attempt: `lock_timeout` 3 s;
+- one statement, including all its lock waits: `statement_timeout` 5 s;
+- waiting for a connection to start the transaction: 5 s;
+- the whole transaction: 10 s.
+
+**What bounds the wait in the session queue.** Postgres applies `lock_timeout` to each lock acquisition attempt
+separately. With several requests of one session queued on the same row, a waiter usually starts a new attempt each
+time the lock changes hands, so its `lock_timeout` restarts. The total wait is therefore bounded by
+`statement_timeout` (SQLSTATE `57014`), not by `lock_timeout` (`55P03`). `lock_timeout` fires only when one holder
+keeps the lock for more than 3 s.
+- Checked locally: with holders keeping the lock for 2 s, a waiter that advanced through the queue waited 4.1 s
+  without an error, while a waiter stuck behind one lock got `55P03` after 3 s.
+- Both errors give 503 with `Retry-After: 1`, and the transaction is rolled back.
+- With the functions next to the database (see "Function region"), a full create transaction takes tens of
+  milliseconds, so 10 parallel requests of one session finish well within the limits. The queue itself is not
+  optimized: serializing one session's requests is intended, and the timeouts are not raised.
+
+On a timeout, a deadlock or a lost connection the transaction is rolled back and the client gets 503. Retrying with
+the same key is safe:
+- if the order was not created, it is created;
+- if it was committed but the response was lost, the retry returns it.
+
+The server does not retry by itself.
+
+**Not every error comes from our API.** A 429 from Vercel WAF, a Vercel platform error or a network failure has a
+different body (or none). The frontend must classify responses by HTTP status first and treat our body format as
+optional.
+
+## Delivery fees: single source of truth
+
+- Fees, payment methods, currency and the order total limit live in `apps/api/src/checkout/checkout-options.ts`.
+- `GET /checkout/options` exposes them; order creation computes the delivery fee with the same module.
+- The frontend has no fee constants of its own (the current 700 ₸ in `apps/web/lib/checkout-schema.ts` is removed in
+  the frontend stage). If the options cannot be loaded, checkout shows an error with retry and does not substitute a
+  fallback fee.
+- If a fee changes while a customer is on the page, `expectedTotalMinorUnits` makes order creation return 409.
+
+## Guest sessions and access to orders
+
+- Cookie `sushi_guest`: 32 random bytes (base64url), `HttpOnly`, `Secure` (configurable off for http://localhost),
+  `SameSite=Lax`, `Path=/api`. The database stores only the SHA-256 of the token.
+- The session is created by an explicit `POST /guest-session` before `POST /orders`, so that a lost order response
+  never loses the cookie that proves ownership.
+- Lifetime: 7 days after the last order (each successful order extends it). An expired or lost cookie means the guest
+  can no longer see the order on the site; the order stays in the database.
+- `POST /guest-session` with a valid, unexpired cookie keeps the session (no new row, the expiry is not extended);
+  a missing, malformed, unknown or expired cookie gets a new session. `Cache-Control: no-store`.
+- `Secure` is on unless `GUEST_COOKIE_SECURE=false` (local development over http only).
+- **Expiry does not delete the row.** An expired session is simply no longer accepted. A session that owns orders
+  cannot be deleted (`onDelete: Restrict`). The cleanup and retention policy is decided separately, together with
+  orders and accounts.
+- Access check in one place: `ownedBy(viewer)` in `apps/api/src/orders/order-access.ts` returns the owner condition
+  that goes into the Prisma query itself (`WHERE id = … AND guestSessionId = …`), so another owner's order is never
+  loaded. It never returns an empty filter: in Prisma `{ guestSessionId: undefined }` means "no condition", so a missing
+  owner throws (500) instead of querying all orders. The same function will serve the future order history list.
+- Anything else than the owner gets the same 404, so the existence of an order is not revealed. Knowing an order id
+  is never enough.
+- Future accounts: `viewer` gains `userId`, and `ownedBy` returns "guest session OR user". `Order.userId` is added
+  together with the `User` model. A missing guest cookie is then not an error for a signed-in user, which is why it
+  already yields 404, not 401. ADMIN access goes through separate `/admin/*` endpoints with a role check, not through
+  `ownedBy`.
+
+### `GET /orders/:id`
+
+- 200 with the same body as `POST /orders` (`toOrderResponse`).
+- 404 `NOT_FOUND` with one identical body and headers when:
+  - the order does not exist or belongs to someone else;
+  - the id is not a UUID (it never reaches the database);
+  - the cookie is missing, malformed or unknown;
+  - the owning session has expired. The order stays in the database; it is just no longer available with that
+    cookie.
+- `Cache-Control: no-store` on every response of this route: 200, every 404 and 5xx. It is set before any check; the
+  exception filter keeps response headers.
+- Reading does not set a cookie and does not extend the session.
+- **Linking guest orders to an account is not automatic.** A shared guest cookie alone is not enough to assign orders
+  to an account: the future flow must show the orders and require an explicit, verified confirmation from the user.
+  Nothing is implemented for this now.
+
+## CSRF protection for state-changing requests
+
+`SameSite=Lax` is one layer, not the only one. State-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) also pass a
+server-side origin check:
+
+- if the `Origin` header is present, it must be in an explicit allowlist: `WEB_ORIGINS` plus the current Vercel
+  deployment's addresses from platform system variables (`VERCEL_URL`, `VERCEL_BRANCH_URL`,
+  `VERCEL_PROJECT_PRODUCTION_URL`, as `https://…`); `Origin: null` is rejected;
+- `Sec-Fetch-Site: cross-site` is rejected;
+- requests without `Origin` (non-browser clients) are allowed; they carry no victim's cookies.
+- A request with a body must be `application/json` (415 otherwise), so a cross-site HTML form cannot produce a valid
+  request. Requests without a body (`POST /guest-session`) pass.
+
+The request's own origin is **not** derived from `Host` or `X-Forwarded-*`: request headers are not proof of the
+site's address. A legitimate domain missing from the list gets a 403 instead of granting extra access; additional
+domains (a custom domain, other production aliases) are added to `WEB_ORIGINS`. Whether the system variables reach
+the API service on Vercel Services must be verified on a Preview deployment.
+
+Both checks run before the body is parsed. Rejected requests get 403 `FORBIDDEN_ORIGIN` or 415
+`UNSUPPORTED_MEDIA_TYPE`.
+
+## Idempotency
+
+- `Idempotency-Key` (UUID) is required for `POST /orders`. The client creates a new key for every new intent and reuses
+  it for retries of the same content.
+- `Order.idempotencyKey` is globally unique; `Order.requestFingerprint` is the SHA-256 of the canonical, validated
+  request (fixed field order, trimmed strings, items sorted by `productId`, `expectedTotalMinorUnits` included).
+- Only successful orders reserve a key; 4xx responses store nothing.
+
+| Situation | Result |
+| --- | --- |
+| New key | order is created, 201 |
+| Same key, same fingerprint, same owner | the stored order is returned, 201 with `Idempotent-Replayed: true` |
+| Same key with a different fingerprint or owner | 422 `IDEMPOTENCY_KEY_REUSED`, no data disclosed |
+| Concurrent requests with one key | serialized by the session lock (see below). Across sessions, the unique index is the final guard: only a `P2002` on `Order_idempotencyKey_key` leads to re-reading the stored order; other unique violations are not treated as replays |
+| Failed attempt (4xx, 5xx, timeout) | rolled back, nothing is reserved; the same key can be retried |
+
+On a replay the session expiry is not extended, but the cookie is set again with the session's remaining lifetime, in
+case the browser never received the cookie from the lost first response.
+
+Lost responses: before sending, the frontend keeps `{ key, body }` in `sessionStorage` and resends it after a network
+error or a reload; the server answers with the same order. `sessionStorage` is only a retry buffer, never the source of
+order data. The client side is described in "Frontend: order submission and result page (stage 6b)".
+
+## Rate limiting
+
+Two layers, no Redis:
+
+1. **Vercel WAF**: `POST` to exactly `/api/orders` or `/api/guest-session`, 40 requests per 10 minutes per IP,
+   action 429. Active on Preview; Production gets it at the merge. The exact rule, the reasoning and the test results
+   are in "Platform protection: Vercel WAF" below. WAF 429 responses do not use our error format and carry no
+   `Retry-After` (see there).
+2. **Per guest session in the database: strict, not approximate.** Order creation runs in a transaction that first
+   locks the guest session row (`SELECT … FOR UPDATE`). Within that lock it checks the idempotency key, then counts the
+   session's orders in the last 10 minutes and rejects with 429 above 5. Requests of one session are serialized, so
+   concurrent requests cannot exceed the limit. An idempotent replay of an existing order is answered before the limit
+   check and is never counted or blocked as a new order.
+
+The per-session limit does not stop an attacker who creates many sessions; that is what the WAF rule covers.
+
+**Preview deployments.** Vercel documentation does not state whether WAF custom and rate limit rules apply to Preview
+deployments or how they interact with Deployment Protection, so this was tested on a real Preview deployment: the rule
+counts and limits Preview traffic (see "Preview tests" below). On Production the rule is enabled at the merge.
+
+## Platform protection: Vercel WAF
+
+### Hobby plan limits
+
+From the Vercel documentation (rate limiting, custom rules and WAF pages, updated August–September 2026):
+
+| Item | Hobby |
+| --- | --- |
+| Rate limit rules | 1 per project, counted within at most 3 custom rules |
+| Window | 10 s – 10 min, fixed window only |
+| Keys | IP or JA4 (headers are Enterprise only) |
+| Included | 1,000,000 allowed requests |
+| Follow-up actions | 429 (default), Log, Deny (403), Challenge |
+| Counters | per region: traffic from several regions can exceed the configured limit |
+| Changes | take effect globally within about 300 ms, no redeploy; rollback through the Audit Log ("Restore") |
+
+The rate limit rule cannot be defined in `vercel.json` (it supports only `deny` and `challenge`). It lives in the
+project firewall settings, so this section is its source of truth: any change is made here first.
+
+### The rule
+
+The active rule (`rule_rate_limit_order_and_guest_session_creation_ZzU8ut`, published with the Vercel CLI on
+2026-11-27):
+
+```json
+{
+  "name": "Rate limit order and guest session creation",
+  "description": "Preview only, Log: POST /api/orders and POST /api/guest-session (exact paths), 40 requests per 600 s per IP",
+  "active": true,
+  "conditionGroup": [
+    {
+      "conditions": [
+        { "type": "environment", "op": "eq", "value": "preview" },
+        { "type": "method", "op": "eq", "value": "POST" },
+        {
+          "type": "path",
+          "op": "inc",
+          "value": ["/api/orders", "/api/orders/", "/api/guest-session", "/api/guest-session/"]
+        }
+      ]
+    }
+  ],
+  "action": {
+    "mitigate": {
+      "action": "rate_limit",
+      "rateLimit": { "algo": "fixed_window", "window": 600, "limit": 40, "keys": ["ip"], "action": "rate_limit" },
+      "redirect": null,
+      "actionDuration": null
+    }
+  }
+}
+```
+
+The description still says "Log": it was written for the Log stage and is updated together with the Production
+change at the merge.
+
+- **One group, AND.** `Preview AND POST AND the path is one of the set`. A `GET` never matches, and neither does any
+  other path: the catalog, `/checkout/options` and `GET /orders/:id` stay outside the limit. Both paths share one
+  counter per IP.
+- **Exact set of paths (`inc`), not a prefix (`pre`).** The limit is meant for order and session creation only.
+  - A prefix would also catch future order mutations (`POST /api/orders/:id/cancel`, a payment start) and any path
+    that merely starts with the same characters (`/api/orders-export`, `/api/guest-sessions`).
+  - New mutation routes get their own limits when they are added.
+  - The set includes the trailing-slash variants because Express accepts them.
+- **Path variants.** Express routes case-insensitively and accepts a trailing slash by default. Checked locally:
+  - `/api/Orders`, `/API/orders`, `/api/ORDERS` and `/api/orders/` all reach the order handler;
+  - `/api//orders`, `/api/%6Frders` and `/api/orders;x` get 404.
+
+  The WAF documentation states that "All operators are case insensitive". The Preview tests confirm it: `/api/Orders`
+  and `/api/orders/` were counted and limited. Firewall Traffic records the path as sent, without normalization.
+  Express routing is not changed.
+- **Environment condition: Preview only, for now.** The WAF configuration is project-wide, so without this condition
+  the rule would also apply to Production. Production gets the rule at the merge (see the runbook), when its code
+  has these routes.
+- **Deployment Protection runs before the custom WAF rules.** Requests stopped by it never reach the rule; tests on
+  protected Preview deployments use a share link.
+- **Limit: 40 per 10 minutes.**
+  - One checkout takes 2–4 requests: the session, the order, a possible retry after `CART_CHANGED`.
+  - Five orders in a row (the per-session limit) fit in about 20 requests, which leaves room for users behind a
+    shared IP (mobile carriers, offices).
+  - The long-run ceiling is 40 requests per IP per 10 minutes. A fixed window allows a burst of up to 80 around a
+    window boundary; Hobby has no other algorithm.
+- **Key: IP, not JA4.** JA4 fingerprints the TLS client and is the same for everyone using the same browser build,
+  so it would turn the limit into a shared one.
+- **Action: 429**, not Challenge (made for pages; it breaks `fetch`) and not Deny (403 is indistinguishable from
+  `FORBIDDEN_ORIGIN`). The rule went through Log first, then was switched to `rate_limit`.
+- **The WAF 429 response** (recorded on Preview):
+  - headers: `content-type: application/json`, `cache-control: private, no-store, max-age=0`,
+    `x-vercel-mitigated: deny`, `server: Vercel`;
+  - there is **no `Retry-After`** header;
+  - body: `{"error":{"code":"429","message":"Too Many Requests","id":"fra1::…"}}`, which is not our error format.
+
+  So the frontend recognizes the WAF 429 by its status, not its body, and waits on its own before retrying when the
+  header is absent. Our own 429 (`ORDER_RATE_LIMITED`) has our body and `Retry-After`.
+- **Mutations come from the browser only.** Server-side requests from Next.js arrive from Vercel's addresses, so
+  routing `POST /api/orders` or `/api/guest-session` through the Next.js server would put all customers under one
+  counter. The frontend calls these endpoints from the browser.
+- **Relation to the per-session limit.** The layers complement each other:
+  - WAF runs before the function and limits mass session creation per IP;
+  - the database limit stays exact and independent of regions;
+  - a retry with the same `Idempotency-Key` after a WAF 429 is safe.
+
+### Managing the rule
+
+- The rule is managed with the Vercel CLI (`vercel firewall rules …`). The Vercel MCP connection can read the
+  firewall configuration but is not allowed to change it (403).
+- Changes are staged as drafts and checked with `rules inspect` and `diff`. `publish` shows a preview and goes live
+  only with `--confirm-name` and the preview's `--effects-digest`.
+- Changing the follow-up action with `rules update` needs the full rate limit options (`--action rate_limit`,
+  algorithm, window, requests, keys) repeated with their current values. With `--rate-limit-action` alone the CLI
+  reports "No changes detected". Conditions are kept as long as `--condition` is not passed.
+- **Rollback:** `vercel firewall rules disable "<rule>"` followed by `publish`, or restoring the previous version
+  through the Firewall Audit Log. It takes effect within seconds.
+- After a test the tester's IP stays limited on these two paths until the window ends (up to 10 minutes).
+
+### Preview tests (2026-11-27)
+
+Test requests match the rule but write nothing:
+- `POST /api/orders` without the guest cookie gets 401 before the transaction;
+- `POST /api/guest-session` with a foreign `Origin` gets 403 and creates no session.
+
+None of the responses set the guest cookie, and no orders or sessions were created. The traffic was checked with
+`vercel firewall traffic list` and `traffic inspect rule <id>`.
+
+1. **Log** (version 1, 58 requests from one IP, deployment in `fra1`):
+   - 37 × `/api/orders`, then `/api/Orders`, `/api/ORDERS` and `/api/orders/`: 401;
+   - 3 × `/api/guest-session` with a foreign `Origin`: 403;
+   - 3 more × `/api/orders`: 401, nothing was blocked;
+   - the controls (`GET /api/products`, `GET /api/orders/:id`, `POST /api/orders/:id`, `POST /api/orders-export`)
+     answered normally.
+
+   Firewall Traffic: 52 `allow` and **6 `log`**, all 6 from the rule, all on the Preview host. In Log mode only the
+   requests over the limit are recorded for the rule; requests within the limit appear as `allow`.
+   - 6 = 46 − 40 means all 46 matching requests were counted, including the path variants and the session
+     requests.
+   - The controls were not counted: otherwise there would be more than 6.
+   - The per-path breakdown inside the rule is approximate (it changed between queries at the same total), so only
+     the totals are relied on.
+2. **429** (version 2, a fresh window 14 minutes after the Log test, 53 requests):
+   - 37 × `/api/orders`: 401, and 3 × `/api/guest-session`: 403. All 40 reached the API.
+   - Then 2 × `/api/orders`, 1 × `/api/guest-session`, `/api/Orders` and `/api/orders/` got **429 from the WAF**.
+     The counter is shared, and the path variants are limited.
+   - After the limit: `GET /api/products` and `GET /api/checkout/options` 200, `GET /api/orders/:id` 404,
+     `POST /api/orders/:id` 404, `POST /api/orders-export` 404. These are the API's answers, not the WAF's.
+   - Production (`sushi-shop-jet.vercel.app`) from the same IP after the limit: `GET /api/products` 200, and
+     `POST /api/orders` 404 from the current Production code, not 429.
+
+   Firewall Traffic: 48 `allow` and **5 `rate-limit`**, all 5 from the rule, on the Preview host. The 2 Production
+   requests are `allow`.
+
+## Databases and environments
+
+- Integration tests and migration checks use the isolated local `*_test` database.
+- **Preview deployments use an isolated Neon database (branch) from the first Preview deployment that can write
+  data** (guest sessions or orders). Pushing a branch triggers a Preview deployment automatically, so the isolated
+  Preview `DATABASE_URL` must be configured before such a branch is pushed. Preview orders never reach the production
+  database.
+- Migrations are applied to Neon only by the project owner, before deploying code that depends on them. Migrations
+  are additive, so old code keeps working with the new schema.
+
+### Connection strings
+
+| Use | Host | Why |
+| --- | --- | --- |
+| Application (Vercel, Production and Preview) | Neon **pooled** host (`…-pooler…`) | Fluid Compute can run several instances, each with its own `pg` pool (up to 10 connections); the pooler (PgBouncer, transaction mode) accepts thousands of clients, direct connections are limited |
+| Migrations (`prisma migrate deploy`) | Neon **direct** host | migrations use advisory locks, which are not reliable through transaction pooling |
+
+**The application works in transaction pooling:**
+- an interactive Prisma transaction holds one connection until it ends;
+- `set_config(…, true)` (`lock_timeout`, `statement_timeout`) is local to the transaction;
+- `SELECT … FOR UPDATE` works inside the transaction;
+- parameterized `pg` queries use unnamed prepared statements.
+
+Concurrency on the real pooled Preview connection is verified (see "Preview verification").
+
+**TLS: `sslmode=verify-full`.**
+- `pg` 8 (`pg-connection-string` 2.14) treats `sslmode=require` as `verify-full` and warns that `pg` 9 will switch
+  to the weaker libpq meaning (encryption without certificate verification).
+- The connection strings set `sslmode=verify-full` explicitly, so a driver upgrade cannot silently weaken TLS.
+- Neon certificates are issued by a public CA, so the default Node.js trust store is enough. No code change.
+
+**`channel_binding=require` has no effect with node-postgres.**
+- `pg-connection-string` 2.14.1 does not read this parameter, and `pg` 8.23.1 enables SCRAM-SHA-256-PLUS only
+  through the client option `enableChannelBinding`. Connections use SCRAM-SHA-256 inside verified TLS.
+- Channel binding would add protection only if certificate verification were bypassed, which `verify-full`
+  prevents, so it is not enabled. Its support through the Neon pooler is unverified.
+- The parameter can stay in the string (`psql` honours it), but it does not mean it is enforced by the application.
+
+**Known state (values are sensitive and not readable through the API):**
+- `DATABASE_URL` has two records: Production only, and Preview only.
+- **Preview** uses the pooled host: the string with `-pooler` was set in Vercel when the Neon `preview` branch was
+  created.
+  - The direct string, taken from Neon Connect with pooling switched off, is used only for migrations. The Vercel
+    value was not changed.
+  - Pooling is therefore not set up again. The stored secret has not been read back; the pooled concurrency test is
+    the practical check.
+- **Preview** uses `sslmode=verify-full` since 2026-11-27 (see "Preview verification").
+- **Production** stays on its current string until the merge (see the runbook below).
+- Channel binding is not added to the code.
+
+### Function region
+
+Neon runs in AWS eu-central-1 (Frankfurt). Vercel Functions run in `iad1` (Washington, D.C.) unless a region is
+configured, so every query crossed the Atlantic.
+- `vercel.json` sets `"regions": ["fra1"]`, the project-level default for all functions (`api` and `web`).
+- The Function Region in the Project Settings is not changed. `vercel.json` is read from the commit being deployed,
+  so only deployments built from this branch run in `fra1`.
+- **Production stays in `iad1` until the merge into `main`**, and gets `fra1` with the first Production deployment
+  after it (see the runbook).
+- The rollback is a revert of this line.
+
+### Preview verification (stage 5, 2026-11-27)
+
+1. **`sslmode=verify-full`.** The owner set it on the Preview `DATABASE_URL`, pooled host kept. Deployment
+   `dpl_DLdbEjPStUHaaN8X6Zjiyve9drci` (`aaa479c`): `GET /api/products` and `/api/checkout/options` answer 200,
+   `POST /api/guest-session` answers 204. The runtime logs have no `pg` SSL warning and no TLS errors.
+2. **Concurrency in `iad1`** (same deployment), through the pooled Preview connection:
+   - one key, 10 parallel requests: 1 × 201 created and 9 × 201 replays, one order;
+   - 10 keys in one session: 5 × 201, 2 × 429 and **3 × 503**.
+   - The 503 responses were `57014` (`statement_timeout`) on `SELECT … FOR UPDATE`. Each create transaction held the
+     session lock for about 1 s: the creates completed about 1 s apart, and one short query took about 300 ms.
+     Through the queue the total wait passed 5 s (see "What bounds the wait in the session queue").
+   - The invariants still held: exactly 5 orders, no duplicates, and the 503 responses created nothing.
+3. **Region.** The API ran in `iad1`: deployment data `regions: ["iad1"]`, `region=iad1` in the logs,
+   `x-vercel-id: fra1:iad1`. After `"regions": ["fra1"]`, deployment `dpl_GLuJ8BF9wUbwJ8jYYvy8cGPZK5oB` (`74ccabf`)
+   shows `regions: ["fra1"]`, `region=fra1` and `x-vercel-id: fra1::fra1`. The main endpoints and the home page
+   answer 200, `POST /api/guest-session` answers 204, and there are no errors or warnings in the logs.
+4. **Latency**, median of 5 requests measured from the client:
+
+   | Request | `iad1` | `fra1` |
+   | --- | --- | --- |
+   | `GET /api/checkout/options` (no database) | 89 ms | 110 ms |
+   | `GET /api/products/:slug` (one query) | 404 ms | 125 ms |
+   | `GET /api/products` | 401 ms | 141 ms |
+
+5. **Concurrency in `fra1`:**
+   - one key: 1 × 201 created and 9 × 201 replays with one id and one `Location`, 0.26–0.51 s;
+   - 10 keys in one session: **5 × 201 and 5 × 429** (`Retry-After: 600`), no 503, 0.18–0.92 s;
+   - the order numbers are consecutive, there are no duplicates, 500 or 503 responses, or client timeouts;
+   - the owner reads every order (200, `no-store`); another session gets 404.
+6. **Test data in Neon Preview:** 12 orders from the two concurrency runs (#3–#14), plus orders #1 and #2 from
+   the stage 3 and 4 smoke tests. The test guest sessions expire on their own and are not deleted.
+
+### Production rollout runbook (deferred until the merge into `main`, after the frontend checkout)
+
+Performed by the owner, in this order:
+
+1. **Freeze:** no other deployments to `main` until step 9.
+2. **Recovery point:** create a Neon branch `pre-orders-migration` from Production.
+   - It is a copy of the data at that moment, not an automatic rollback.
+   - Restoring from it discards every write made after it (catalog edits, sessions, orders). So the time between
+     this step and the merge is kept short.
+   - After the new code has accepted real orders, a fix-forward migration is preferred to a restore.
+3. **Before the migration**, with the direct Production string (`sslmode=verify-full`, set only for the command, never
+   written to `.env`):
+   - `prisma migrate status` shows exactly one pending migration, `20261124000000_orders_guest_sessions`;
+   - `SELECT count(*) FROM "Order"` is 0. The migration itself also aborts, without changes, if orders exist.
+4. **Apply:** `pnpm --filter api db:deploy` with the same direct string.
+5. **After the migration:**
+   - `prisma migrate status` reports the schema as up to date;
+   - the current Production deployment still serves the catalog. The migration is additive and the old code does
+     not write orders.
+6. **If the migration fails:** do not delete data. Inspect the failed migration, then fix it and mark it with
+   `prisma migrate resolve`, or restore from step 2 (nothing has been written by the new code yet).
+7. **Production `DATABASE_URL`:** the pooled host with `sslmode=verify-full`. It applies to new deployments only; the
+   format has already been verified on Preview.
+8. **Merge** into `main` through a PR, then the Production deployment. It brings `"regions": ["fra1"]` from
+   `vercel.json`: Production moves from `iad1` to `fra1` at this point, not earlier.
+9. **Production checks:**
+   - the deployment data show `regions: ["fra1"]`, and the runtime logs show `region=fra1`;
+   - catalog, `/checkout/options` (including the CDN `s-maxage` hit), `POST /api/guest-session`;
+   - the WAF rule on Production:
+     - remove the `environment = preview` condition, in Log mode first, and update the description;
+     - run the same no-write series on the production domain;
+     - then switch to 429;
+   - whether to create a test order in the production database is decided at that point.
+10. **Cleanup:** delete `pre-orders-migration` after a period of stable operation.
+
+### Migration status
+
+| Migration | Local / test | Neon Preview | Neon Production |
+| --- | --- | --- | --- |
+| `20261124000000_orders_guest_sessions` | applied | applied | **not applied**: must be applied by the owner before the branch is merged into `main` |
+
+## Order and payment status
+
+`POST /orders` always sets `status = NEW` and `paymentStatus = UNPAID`; clients cannot set statuses. `OrderStatus` and
+`PaymentStatus` are separate enums and stay separate: payment confirms money, the order status describes fulfilment.
+
+### Requirements for the payment stage (stage 8)
+
+The provider and the exact payment flow are chosen before stage 8 starts (a sandbox with KZT support, a hosted payment
+page and signed webhooks). Whatever the provider, stage 8 follows these rules so that accounts (stage 9) and the admin
+panel (stage 10) build on it without rework:
+
+1. **One place for status transitions.** A server module defines the allowed transitions of `status` and
+   `paymentStatus` and applies them inside a transaction with a row lock on the order. Webhooks, the reconciliation
+   job and later the admin panel change statuses only through it; no handler writes a status directly. An impossible
+   transition (for example `CANCELLED` → `PAID`) is rejected and recorded, not applied.
+2. **`OrderEvent` history from the start.** Every transition writes an event: order, type, old and new value, source
+   (`system`, `webhook`, later `admin` with the user), time. The admin panel shows this history, so it has to exist
+   before the first payment status changes.
+3. **Webhooks.**
+   - The signature is verified on the raw request body (a separate body parser setting for this route only); the
+     route is exempt from the `Origin` check, which is meant for browsers.
+   - Idempotent: the provider event id is stored with a unique constraint, so a repeated delivery changes nothing and
+     still gets 2xx.
+   - Events can arrive late or out of order: the handler applies only transitions allowed from the current state.
+   - Refund events from the provider are handled (`REFUNDED`); starting a refund from the admin panel is stage 10.
+4. **Starting a payment** is idempotent like `POST /orders` (a key per attempt; a repeated request returns the same
+   payment session), and only the order owner (`ownedBy`) can start it. Amount and currency come from the order in
+   the database, never from the client.
+5. **Reconciliation and expiry of unpaid orders.** A scheduled job, not the browser, closes the gaps:
+   - payments still `PENDING` after a set time are checked against the provider API (a lost webhook);
+   - online orders that stay unpaid past a deadline are cancelled through the same transition module.
+
+   The job is idempotent and safe to run concurrently with webhooks (the row lock decides). It never deletes orders.
+6. **Preview.** Preview deployments are behind Deployment Protection, so provider webhooks need an agreed way through
+   (for example Protection Bypass for Automation). This is a Vercel settings change and is decided with the owner;
+   locally, events are forwarded by the provider's CLI.
+
+## Personal data and demo orders
+
+The shop is a demo: orders are stored for real, but nobody fulfils them. Name, phone and address in an order are still
+personal data, so:
+
+- **The customer is told before submitting.** One unobtrusive note under the submit button (linked to it with
+  `aria-describedby`): «Демонстрационный проект. Заказы не выполняются.» The order page says the same.
+- **Retention period: 30 days, cleanup is manual.** Older orders are deleted by the owner with a manual command; there
+  is deliberately no schedule and no automatic deletion of all orders. 30 days is the established retention period,
+  not a guarantee that an order disappears exactly when it expires: it stays until the next manual run.
+
+  ```bash
+  pnpm --filter api db:purge:orders                        # preview: what would be deleted (nothing is changed)
+  pnpm --filter api db:purge:orders --apply                # delete unpaid orders older than 30 days
+  pnpm --filter api db:purge:orders --older-than-days=7 --apply
+  ```
+
+  - One transaction: orders older than the limit (their items by cascade), then guest sessions that have expired and
+    have no orders left. Sessions still in use are kept.
+  - **Only orders without money involved**: payment on delivery (`CASH`, `CARD_ON_DELIVERY`, listed explicitly) and
+    payment status `UNPAID`. Orders with an online payment method (stage 8) or any other payment status (`PENDING`,
+    `PAID`, `FAILED`, `REFUNDED`) are never deleted by it, and their expired guest session is kept too. Retention
+    of paid orders (accounting) is decided at stage 8 together with the payment records.
+  - The command prints the database host and name and the counts only: no personal data, no connection string.
+  - For Neon it is run by the owner with the direct connection string set only for the command, like migrations.
+- **Personal data never reaches logs or caches**: the API does not log request bodies, and the order page loads the
+  order in the browser (see "Frontend: order submission and result page").
+
+## Frontend: checkout options (stage 6a)
+
+- The checkout form loads `GET /api/checkout/options` in the browser (`useCheckoutOptions`, `cache: "no-store"`),
+  in parallel with the cart price check. The frontend has no fee, currency or limit constants and no fallback tariff.
+  It only keeps labels per code (`apps/web/lib/checkout-options.ts`); a code without a label is dropped and never
+  selected, by default or otherwise.
+- The response is validated with Zod (`currency` must be `KZT`, fees are non-negative integers). An unexpected
+  response is an error, like a network failure, a 429 or a 503: the form shows a message with "Повторить" and the
+  order cannot be submitted. There is no automatic retry, so a failing API does not cause a request loop. A newer
+  request or unmounting aborts the previous one, so a late response is never applied.
+- The total is computed on every render in integer tiyn: `cart.totalMinorUnits + fee of the selected method`
+  (`computeCheckoutTotal`). The cart keeps one sum (`totalMinorUnits`); tenge for display are derived from it.
+  Stage 6b sends the same value as `expectedTotalMinorUnits`.
+- Submitting is possible only when the cart is verified, the options came from the latest request, the selected
+  delivery and payment methods are among the available ones and the total does not exceed
+  `maxOrderTotalMinorUnits`. While options reload, the last ones stay on screen but do not count as confirmed.
+- If the selected method is missing from fresh options, the value is cleared rather than replaced, and the address
+  errors are cleared with it; the customer picks again. With no supported delivery or payment methods the form
+  explains that ordering is unavailable.
+- "Картой на сайте" is a disabled design placeholder ("Скоро") with its own radio group name: it is not a form value
+  and never reaches an order. Online payment will arrive as a regular method from the API.
+
+Verified on Preview (commit `31775f5`, Next.js 16.4.6, body-parser 2.4.0): both services build, the install uses the
+lockfile as is; `GET /api/checkout/options` returns the server tariffs (courier 700 ₸); `/`, `/catalog`, `/about`,
+`/checkout` and a product page return 200 and an unknown product returns HTTP 404; the path without `/api` is not
+routed to the API; the checkout client bundle calls the relative `/api/checkout/options` and contains no fee
+constants, `NEXT_PUBLIC_API_URL` or local API address; no runtime errors or warnings. No orders were created in the
+Preview database. The interactive checkout UI (tariff and total, states, layouts) was checked manually against the
+local stack.
+
+## Frontend: order submission and result page (stage 6b)
+
+The browser sends all state-changing requests itself (same origin, `/api`): the HttpOnly guest cookie (`Path=/api`)
+and `Origin` are added by the browser, and the WAF counts the customer's IP, not the Next.js server.
+
+**Submission** (`useOrderSubmission`, pure helpers in `apps/web/lib/order-request.ts`, `order-outcome.ts`,
+`pending-order.ts`):
+
+1. The body is built from the validated form, `cart.items` and the total on screen
+   (`expectedTotalMinorUnits = checkoutTotal.totalMinorUnits`) with a fixed field order, so the same data always gives
+   the same JSON string. The server still decides the final price (`409 CART_CHANGED` on a mismatch).
+2. A new intent (a body different from the pending one) gets a new `Idempotency-Key` (`crypto.randomUUID()`), and
+   `POST /guest-session` is called before its first attempt. Retries of the same body reuse the key and do not create
+   a new session unless the server answers 401.
+3. Before the first `POST /orders`, `{ key, body, savedAt, orderId: null }` is written to `sessionStorage`
+   (`sushi-shop:pending-order:v1`). It holds only what is sent; the cookie never reaches JS storage. A record that is
+   corrupt, of another shape or older than 24 hours is deleted and never sent.
+4. A synchronous guard ignores a second submit while one is in flight; the form is a disabled `<fieldset>` while
+   sending, and the summary shows the pending request's total.
+
+**Classifying a response.** The status is read first, our error body is optional (WAF and platform errors use other
+formats). The server checks the key before prices, availability and limits, so the outcome is known for:
+
+| Response | Meaning | Client action |
+| --- | --- | --- |
+| 201 | created; id from the body, or from `Location` if the body is unusable | record gets `orderId`, ordered quantities leave the cart, `router.replace('/orders/{id}')` |
+| 400 `VALIDATION_FAILED`, 409, 422 `ORDER_TOTAL_LIMIT_EXCEEDED`, our 429 | no order with this key in this session | record deleted, form editable; cart and options refreshed (409, 422) or field errors set (400); the next attempt gets a new key |
+| 401 | no session | `POST /guest-session`, one retry with the same key |
+| 422 `IDEMPOTENCY_KEY_REUSED` | the key belongs to another session or content: an order may exist | form stays read-only, record kept, no new key; "Оформить заново" first warns that a second order may be created, and only the confirmation discards the record (the new key appears on the next submit) |
+| network error, 20 s timeout, 5xx not in our format, 201 without an id | unknown: an order may exist | automatic retries with the same key and body after 1 s and 2 s (`Retry-After` up to 5 s is used instead), then read-only form with "Повторить отправку" |
+| our 503 `SERVICE_UNAVAILABLE` | nothing created by this attempt | the same automatic retries |
+| WAF 429 (no `Retry-After`) | nothing created by this attempt | no automatic retry; the message does not promise a wait time |
+| 400 key errors, 403, 413, 415 | rejected before orders are touched | generic message; says nothing about earlier attempts |
+
+A definite answer clears the uncertainty of earlier lost attempts. After a reload, a record without `orderId` is
+resent once automatically ("Проверяем ранее отправленный заказ…", the form shows the sent data); a record with
+`orderId` shows a link to that order instead of sending anything.
+
+**Cart.** Only after 201, and only the ordered quantities are removed (`removeOrdered`): items added during sending
+stay. Whether an order has already been subtracted is recorded next to the cart in `localStorage`
+(`sushi-shop:ordered:v1`, last 20 orders, 7 days), shared by all tabs, so a repeated 201 (reload, replay, a duplicated
+tab that copied `sessionStorage`) never subtracts twice. `CartProvider` listens to `storage` events: a tab with a stale cart takes the newer version instead of writing
+the ordered items back.
+
+**Result page `/orders/[id]`.** The server shell reads the id from `params` inside `Suspense`; the order is loaded in
+the browser with `GET /api/orders/:id` (`no-store`), because the cookie is not sent to page requests and personal data
+must not pass through page rendering or caching. Only server data is shown (never the retry buffer); totals, statuses
+and items come from the response. A non-UUID id is "not found" without a request; 404 (missing, foreign order, expired
+session) has one message; other failures show "Повторить". Dates are shown in `Asia/Almaty`
+(`apps/web/lib/shop-config.ts`), unknown status or method codes get a fallback label, text is rendered as text only.
+`generateStaticParams` returns one placeholder id (not a UUID, so its page shows "not found" without a request):
+Cache Components needs at least one path, as on product pages. Real ids are not limited (`dynamicParams` stays on)
+and are rendered per request; the server never sees order data. The header reads `usePathname()` outside
+`Suspense`, which keeps unknown dynamic params from getting a prebuilt shell: that is what gives unknown products a
+real HTTP 404 on the first request. Moving those reads into `Suspense` was tried and reverted: the product fallback
+shell is then sent first with status 200 (a "soft 404" with `noindex`). The page sets `robots: noindex`. Opening the order removes its retry record.
+
+**Known limitations.**
+
+- `/checkout/options` is cached by the CDN for up to 60 s (`s-maxage`): after a fee change a customer may see
+  `CART_CHANGED` until the cache expires. Fees change only with a deployment.
+- Two tabs checking out the same cart create two intents with different keys and can produce two orders; the
+  per-session limit bounds this. A server-side cart would be needed to prevent it.
+- A guest session that expires (7 days) before a pending retry turns the retry into `IDEMPOTENCY_KEY_REUSED`; the
+  order may exist but is no longer readable from this browser.
+- Next.js keeps a left page hidden (`Activity`) and runs its effects again when it is shown; the submission hook resets
+  its state on cleanup and rereads the record, so a returning visit never shows a stale "sending" or "created" state.
+
+**Tests.** Unit and component tests (Vitest) cover the request builder, response classification, retry buffer,
+submission hook (double submit, retries, 401, conflicts, reload recovery, unmount), checkout integration, result page
+and cross-tab cart sync. Browser E2E tests (Playwright, `apps/web/e2e`, `pnpm --filter web e2e`) run a production
+build of Next.js with NestJS against a separate local database `<db>_e2e_test` (created, migrated and seeded before the
+run, orders and sessions removed after it): pickup from a product card, courier, reload and Back, owner versus another
+browser session, cross-tab cart update, double submit, a lost 201, an unknown outcome resolved after a reload and
+`409 CART_CHANGED`, plus the homepage menu and the minimum quantity on checkout. Chromium is the main engine; the
+`@smoke` scenario can also run in Firefox and WebKit with `E2E_ALL_BROWSERS=1`. All suites run in CI on every push
+(see "Continuous integration").
+
+**Preview.** Verified on Preview (isolated Neon Preview branch): a pickup and a courier order from the browser, owner
+access by cookie (`GET /api/orders/:id` is 404 without the cookie and from another session), an idempotent replay with
+the same key, a real HTTP 404 for unknown products on the first request, cart and checkout on mobile, tablet and
+desktop widths. Fixes from the manual check: the homepage menu and the checkout recommendations are loaded per request
+(`connection()`), because `API_URL` is not available during the Vercel build and an API error had been prerendered
+into the static shell; in the cart drawer and on checkout the quantity cannot go below 1 (removal only by the delete
+button, the catalog keeps removing at 0); narrow cart items and summary footers choose their layout by container
+width.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push, every pull request and manually (`workflow_dispatch`), with no
+secrets and no access to Neon, Vercel or Production:
+
+| Job | Checks |
+| --- | --- |
+| API | `prisma generate`, migrations on the clean container database and `prisma migrate diff` against `schema.prisma`, oxlint, `tsc`, unit tests, API e2e tests, build |
+| Web | ESLint, `next typegen` + `tsc`, unit and component tests |
+| Browser E2E | Playwright (Chromium) on a production build of Next.js with the real API |
+
+The API and browser E2E jobs get their own PostgreSQL 18 container. The test suites create their databases
+(`*_test`, `*_e2e_test`) from `DATABASE_URL`, apply the migrations to them (`prisma migrate deploy`) and refuse any
+other name or a non-local host for the browser tests.
+
+## Stages
+
+| # | Stage | Status |
+| --- | --- | --- |
+| 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
+| 2 | Migration, guest session, origin check | done (Preview verified) |
+| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
+| 4 | `GET /orders/:id`, access check | done (Preview verified) |
+| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
+| 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
+| 6b | Frontend: order submission, retries, order result page | done (Preview verified, see "Frontend: order submission and result page") |
+| 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; then the merge and the rollout (runbook) | in progress |
+| 8 | Test online payment: provider sandbox, webhooks, payment statuses, reconciliation (see "Requirements for the payment stage") | — |
+| 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
+| 10 | Admin panel: products, orders and statuses, users, role-based access | — |
+| 11 | Final testing and polish | — |

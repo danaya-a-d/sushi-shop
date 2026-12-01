@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { emptyCart } from "@/lib/cart";
-import { CART_STORAGE_KEY, type CartStorage, loadCart, saveCart } from "@/lib/cart-storage";
+import {
+  CART_STORAGE_KEY,
+  type CartStorage,
+  ORDERED_STORAGE_KEY,
+  claimOrderedCartRemoval,
+  loadCart,
+  saveCart,
+} from "@/lib/cart-storage";
 
 /** Простое хранилище в памяти вместо localStorage. */
 function fakeStorage(initial: Record<string, string> = {}) {
@@ -106,5 +113,39 @@ describe("saveCart", () => {
   it("хранилища нет — false", () => {
     expect(saveCart({ items: [] }, null)).toBe(false);
     expect(saveCart({ items: [] })).toBe(false);
+  });
+});
+
+describe("claimOrderedCartRemoval", () => {
+  const NOW = 1_800_000_000_000;
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("товары заказа убираются один раз: вторая обработка (другая вкладка, повтор) получает false", () => {
+    const { storage } = fakeStorage();
+    expect(claimOrderedCartRemoval("order-a", storage, NOW)).toBe(true);
+    expect(claimOrderedCartRemoval("order-a", storage, NOW + 1000)).toBe(false);
+    expect(claimOrderedCartRemoval("order-b", storage, NOW + 2000)).toBe(true);
+  });
+
+  it("отметки старше недели и сверх 20 последних забываются", () => {
+    const { storage, data } = fakeStorage();
+    claimOrderedCartRemoval("old", storage, NOW);
+    expect(claimOrderedCartRemoval("old", storage, NOW + 8 * DAY)).toBe(true);
+
+    for (let i = 0; i < 25; i += 1) claimOrderedCartRemoval(`o-${i}`, storage, NOW + 9 * DAY);
+    expect(JSON.parse(data.get(ORDERED_STORAGE_KEY) ?? "[]")).toHaveLength(20);
+  });
+
+  it("повреждённая отметка и недоступное хранилище не мешают убрать товары", () => {
+    expect(claimOrderedCartRemoval("x", fakeStorage({ [ORDERED_STORAGE_KEY]: "{bad" }).storage, NOW)).toBe(true);
+    expect(claimOrderedCartRemoval("x", fakeStorage({ [ORDERED_STORAGE_KEY]: '{"a":1}' }).storage, NOW)).toBe(true);
+    const full: CartStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(claimOrderedCartRemoval("x", full, NOW)).toBe(true);
+    expect(claimOrderedCartRemoval("x", null, NOW)).toBe(true);
   });
 });

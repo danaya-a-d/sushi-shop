@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { makeApiProduct } from "@/test-utils/fixtures";
-import { MAX_IDS_PER_REQUEST, createFetchProductsByIds, createFetchProductsPage } from "./browser";
+import {
+  BROWSER_API_BASE,
+  MAX_IDS_PER_REQUEST,
+  createFetchCheckoutOptions,
+  createFetchProductsByIds,
+  createFetchProductsPage,
+} from "./browser";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -92,13 +98,83 @@ describe("createFetchProductsByIds", () => {
   });
 });
 
-describe("относительный адрес API (тот же origin, Vercel)", () => {
-  it("NEXT_PUBLIC_API_URL=/api: запросы идут на /api/... без абсолютного адреса", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () =>
-      json({ items: [], nextCursor: null }),
-    );
-    await createFetchProductsPage({ baseUrl: "/api", fetchImpl })({ category: "rolls" });
-    expect(String(fetchImpl.mock.calls[0][0])).toBe("/api/products?category=rolls&limit=12");
+describe("адрес API по умолчанию: /api на том же origin", () => {
+  it("без baseUrl все браузерные запросы идут на /api/... без абсолютного адреса", async () => {
+    expect(BROWSER_API_BASE).toBe("/api");
+
+    const page = vi.fn<typeof fetch>(async () => json({ items: [], nextCursor: null }));
+    await createFetchProductsPage({ fetchImpl: page })({ category: "rolls" });
+    expect(String(page.mock.calls[0][0])).toBe("/api/products?category=rolls&limit=12");
+
+    const byIds = vi.fn<typeof fetch>(async () => json({ ...empty, missing: ["1"] }));
+    await createFetchProductsByIds({ fetchImpl: byIds })(["1"]);
+    expect(String(byIds.mock.calls[0][0])).toBe("/api/products/by-ids?ids=1");
+
+    const checkout = vi.fn<typeof fetch>(async () => json(checkoutOptionsBody()));
+    await createFetchCheckoutOptions({ fetchImpl: checkout })();
+    expect(String(checkout.mock.calls[0][0])).toBe("/api/checkout/options");
+  });
+});
+
+/** Ответ GET /checkout/options в том виде, в каком его отдаёт API сейчас */
+const checkoutOptionsBody = (overrides: Record<string, unknown> = {}) => ({
+  currency: "KZT",
+  deliveryMethods: [
+    { code: "pickup", feeMinorUnits: 0 },
+    { code: "courier", feeMinorUnits: 70000 },
+  ],
+  paymentMethods: [{ code: "cash" }, { code: "card_on_delivery" }],
+  maxOrderTotalMinorUnits: 100000000,
+  ...overrides,
+});
+
+describe("createFetchCheckoutOptions", () => {
+  const fetchWith = (body: unknown, status = 200) =>
+    createFetchCheckoutOptions({ baseUrl: "http://api.test", fetchImpl: async () => json(body, status) })();
+
+  it("приводит ответ к условиям оформления: суммы в тиынах, порядок как в API", async () => {
+    await expect(fetchWith(checkoutOptionsBody())).resolves.toEqual({
+      deliveryMethods: [
+        { code: "pickup", feeMinorUnits: 0 },
+        { code: "courier", feeMinorUnits: 70000 },
+      ],
+      paymentMethods: [{ code: "cash" }, { code: "card_on_delivery" }],
+      maxOrderTotalMinorUnits: 100000000,
+    });
+  });
+
+  it("передаёт signal и не использует браузерный кэш: тариф должен быть актуальным", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => json(checkoutOptionsBody()));
+    const controller = new AbortController();
+    await createFetchCheckoutOptions({ baseUrl: "http://api.test", fetchImpl })({ signal: controller.signal });
+    expect(String(fetchImpl.mock.calls[0][0])).toBe("http://api.test/checkout/options");
+    expect(fetchImpl.mock.calls[0][1]).toMatchObject({ cache: "no-store", signal: controller.signal });
+  });
+
+  it.each([
+    ["другая валюта", { currency: "USD" }],
+    ["отрицательный тариф", { deliveryMethods: [{ code: "pickup", feeMinorUnits: -1 }] }],
+    ["дробные тиыны", { deliveryMethods: [{ code: "courier", feeMinorUnits: 700.5 }] }],
+    ["тариф строкой", { deliveryMethods: [{ code: "courier", feeMinorUnits: "70000" }] }],
+    ["нулевой лимит", { maxOrderTotalMinorUnits: 0 }],
+    ["нет списка способов оплаты", { paymentMethods: undefined }],
+  ])("неожиданный ответ (%s) — ApiError invalid, а не тариф по умолчанию", async (_, overrides) => {
+    await expect(fetchWith(checkoutOptionsBody(overrides))).rejects.toMatchObject({ kind: "invalid" });
+  });
+
+  it("ошибки сети и HTTP (в том числе 429 от WAF и 503) — ApiError", async () => {
+    await expect(fetchWith({}, 503)).rejects.toMatchObject({ kind: "http", status: 503 });
+    await expect(
+      fetchWith({ error: { code: "429", message: "Too Many Requests", id: "fra1::x" } }, 429),
+    ).rejects.toMatchObject({ kind: "http", status: 429 });
+    await expect(
+      createFetchCheckoutOptions({
+        baseUrl: "http://api.test",
+        fetchImpl: async () => {
+          throw new TypeError("fetch failed");
+        },
+      })(),
+    ).rejects.toMatchObject({ kind: "network" });
   });
 });
 

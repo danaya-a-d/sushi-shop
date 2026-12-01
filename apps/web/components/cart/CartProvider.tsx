@@ -30,7 +30,7 @@ import {
   selectLines,
   selectSummary,
 } from "@/lib/cart-products";
-import { loadCart, saveCart } from "@/lib/cart-storage";
+import { CART_STORAGE_KEY, loadCart, saveCart } from "@/lib/cart-storage";
 import type { Product } from "@/types/product";
 
 /** Публичный интерфейс корзины для клиентских компонентов. */
@@ -41,8 +41,11 @@ type CartContextValue = {
   lines: readonly CartLineView[];
   /** Всего единиц товаров */
   count: number;
-  /** Сумма доступных позиций по данным справочника, ₸. Итоговой считается при `totalReliable` */
-  total: number;
+  /**
+   * Сумма доступных позиций по данным справочника в тиынах — единственное значение суммы корзины;
+   * тенге для экрана получаются из него (minorUnitsToMajor). Итоговой считается при `totalReliable`
+   */
+  totalMinorUnits: number;
   totalReliable: boolean;
   /** Есть данные обо всех позициях (возможно, устаревшие на время перепроверки): сумму можно показать, но не считать итоговой */
   totalKnown: boolean;
@@ -64,6 +67,11 @@ type CartContextValue = {
   decrement: (productId: string) => void;
   remove: (productId: string) => void;
   clear: () => void;
+  /**
+   * Убрать из корзины оформленные количества (после создания заказа). Добавленное за время отправки
+   * остаётся. Вызывающий отвечает за то, чтобы один заказ вычитался один раз (lib/pending-order.ts)
+   */
+  removeOrdered: (items: readonly CartLine[]) => void;
   /** Перепроверить цены и доступность всех позиций одним пакетным запросом. Безопасно вызывать часто. */
   refresh: () => void;
 };
@@ -76,6 +84,8 @@ type ProviderState = { cart: CartState; isReady: boolean; registry: ProductRegis
 type ProviderAction =
   | Exclude<Parameters<typeof cartReducer>[1], { type: "hydrate" }>
   | { type: "restore"; stored: CartState }
+  /** Корзину изменила другая вкладка: её версия заменяет текущую (без объединения) */
+  | { type: "sync"; stored: CartState }
   | RegistryAction;
 
 const initialState: ProviderState = { cart: emptyCart, isReady: false, registry: emptyRegistry };
@@ -92,6 +102,12 @@ function providerReducer(state: ProviderState, action: ProviderAction): Provider
         }),
         isReady: true,
       };
+
+    case "sync": {
+      if (!state.isReady) return state;
+      const cart = cartReducer(state.cart, { type: "hydrate", state: action.stored });
+      return { ...state, cart };
+    }
 
     case "seed":
     case "request":
@@ -136,6 +152,20 @@ export function CartProvider({ children, fetchProducts = fetchProductsByIds }: C
   useEffect(() => {
     if (isReady) saveCart(cart);
   }, [cart, isReady]);
+
+  // Другая вкладка изменила корзину (в том числе оформила заказ и убрала товары): берём её версию.
+  // Иначе эта вкладка при следующем изменении записала бы в localStorage свою устаревшую корзину и
+  // «вернула» оформленные товары. Событие storage приходит только в другие вкладки, поэтому цикла нет:
+  // сохранение того же значения событие не порождает.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      // key === null: хранилище очищено целиком
+      if (event.key !== null && event.key !== CART_STORAGE_KEY) return;
+      dispatch({ type: "sync", stored: loadCart() });
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   // 3) Загрузка товаров. inflight — id, по которым запрос уже идёт: повторный вызов (Strict Mode,
   // быстрые клики, открытие корзины сразу после перехода на checkout) не создаёт дубль запроса.
@@ -198,7 +228,7 @@ export function CartProvider({ children, fetchProducts = fetchProductsByIds }: C
       items: cart.items,
       lines,
       count: getCartCount(cart),
-      total: summary.total,
+      totalMinorUnits: summary.totalMinorUnits,
       totalReliable: summary.totalReliable,
       totalKnown: summary.totalKnown,
       isReady,
@@ -213,6 +243,7 @@ export function CartProvider({ children, fetchProducts = fetchProductsByIds }: C
       decrement: (productId) => dispatch({ type: "decrement", productId }),
       remove: (productId) => dispatch({ type: "remove", productId }),
       clear: () => dispatch({ type: "clear" }),
+      removeOrdered: (items) => dispatch({ type: "subtract", items }),
       refresh,
     };
   }, [cart, registry, isReady, refresh]);

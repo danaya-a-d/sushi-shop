@@ -1,11 +1,15 @@
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
-import { configureApp } from './app.setup.js';
+import { configureApp, nestAppOptions } from './app.setup.js';
 import { loadRootEnv } from './config/load-env.js';
 
 async function bootstrap() {
   loadRootEnv();
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(
+    AppModule,
+    nestAppOptions,
+  );
   configureApp(app);
   // SIGTERM/SIGINT запускают onModuleDestroy: PrismaService закрывает соединения с БД
   app.enableShutdownHooks();

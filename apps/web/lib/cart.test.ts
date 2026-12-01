@@ -6,7 +6,7 @@ import {
   cartReducer,
   emptyCart,
   getCartCount,
-  getCartTotal,
+  getCartTotalMinorUnits,
   mergeCarts,
   sanitizeCart,
 } from "@/lib/cart";
@@ -162,27 +162,29 @@ describe("getCartCount", () => {
   });
 });
 
-describe("getCartTotal", () => {
+describe("getCartTotalMinorUnits", () => {
   const prices: Record<string, number> = { a: 100, b: 250 };
   const lookup = (id: string) =>
     id in prices ? { id, price: prices[id] } : undefined;
 
-  it("умножает цену на количество и суммирует позиции", () => {
-    expect(getCartTotal(cart(["a", 2], ["b", 3]), lookup)).toBe(2 * 100 + 3 * 250);
+  it("умножает цену на количество и суммирует позиции, результат в целых тиынах", () => {
+    expect(getCartTotalMinorUnits(cart(["a", 2], ["b", 3]), lookup)).toBe((2 * 100 + 3 * 250) * 100);
   });
 
   it("пустая корзина — 0", () => {
-    expect(getCartTotal(emptyCart, lookup)).toBe(0);
+    expect(getCartTotalMinorUnits(emptyCart, lookup)).toBe(0);
   });
 
   it("товар, которого нет в каталоге, в сумму не входит и не вызывает ошибку", () => {
-    expect(getCartTotal(cart(["a", 1], ["gone", 5]), lookup)).toBe(100);
+    expect(getCartTotalMinorUnits(cart(["a", 1], ["gone", 5]), lookup)).toBe(10_000);
   });
 
   it("дробные цены суммируются без накопления ошибки округления", () => {
     const fractional = (id: string) => ({ id, price: 0.1 });
-    expect(getCartTotal(cart(["a", 3]), fractional)).toBe(0.3);
-    expect(getCartTotal(cart(["a", 1], ["b", 2]), (id) => ({ id, price: id === "a" ? 0.1 : 0.2 }))).toBe(0.5);
+    expect(getCartTotalMinorUnits(cart(["a", 3]), fractional)).toBe(30);
+    expect(
+      getCartTotalMinorUnits(cart(["a", 1], ["b", 2]), (id) => ({ id, price: id === "a" ? 0.1 : 0.2 })),
+    ).toBe(50);
   });
 });
 
@@ -270,5 +272,24 @@ describe("mergeCarts", () => {
   it("с пустой корзиной возвращает содержимое другой", () => {
     expect(mergeCarts(cart([A, 2]), emptyCart)).toEqual(cart([A, 2]));
     expect(mergeCarts(emptyCart, cart([B, 1]))).toEqual(cart([B, 1]));
+  });
+});
+
+describe("cartReducer: subtract (оформленный заказ)", () => {
+  it("убирает оформленные количества, добавленное позже остаётся", () => {
+    const state = cart([A, 3], [B, 1], ["c", 2]);
+    const next = cartReducer(state, { type: "subtract", items: [{ productId: A, quantity: 2 }, { productId: B, quantity: 1 }] });
+    expect(next).toEqual(cart([A, 1], ["c", 2]));
+  });
+
+  it("товара уже нет в корзине или его меньше заказанного — позиция просто удаляется", () => {
+    const state = cart([A, 1]);
+    expect(cartReducer(state, { type: "subtract", items: [{ productId: A, quantity: 5 }, { productId: B, quantity: 1 }] })).toEqual(emptyCart);
+  });
+
+  it("нечего вычитать — тот же объект (без перерисовки)", () => {
+    const state = cart([A, 1]);
+    expect(cartReducer(state, { type: "subtract", items: [{ productId: B, quantity: 1 }] })).toBe(state);
+    expect(cartReducer(state, { type: "subtract", items: [] })).toBe(state);
   });
 });

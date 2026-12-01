@@ -1,6 +1,41 @@
 import { describe, expect, it } from "vitest";
 import { makeApiProduct } from "@/test-utils/fixtures";
-import { toCategory, toProduct, toProductsPage } from "./mappers";
+import { toCategory, toCheckoutOptions, toProduct, toProductsPage } from "./mappers";
+
+describe("toCheckoutOptions", () => {
+  const api = {
+    currency: "KZT" as const,
+    deliveryMethods: [
+      { code: "drone", feeMinorUnits: 100 },
+      { code: "courier", feeMinorUnits: 70000 },
+      { code: "pickup", feeMinorUnits: 0 },
+      { code: "courier", feeMinorUnits: 1 },
+    ],
+    paymentMethods: [{ code: "card_online" }, { code: "card_on_delivery" }, { code: "cash" }],
+    maxOrderTotalMinorUnits: 100000000,
+  };
+
+  it("оставляет только известные frontend коды в порядке API, повтор кода игнорируется", () => {
+    expect(toCheckoutOptions(api)).toEqual({
+      deliveryMethods: [
+        { code: "courier", feeMinorUnits: 70000 },
+        { code: "pickup", feeMinorUnits: 0 },
+      ],
+      paymentMethods: [{ code: "card_on_delivery" }, { code: "cash" }],
+      maxOrderTotalMinorUnits: 100000000,
+    });
+  });
+
+  it("только неизвестные коды — пустые списки, а не вариант по умолчанию", () => {
+    const result = toCheckoutOptions({
+      ...api,
+      deliveryMethods: [{ code: "drone", feeMinorUnits: 0 }],
+      paymentMethods: [],
+    });
+    expect(result.deliveryMethods).toEqual([]);
+    expect(result.paymentMethods).toEqual([]);
+  });
+});
 
 describe("toProduct", () => {
   it("переводит минимальные единицы в основные в одном месте", () => {
