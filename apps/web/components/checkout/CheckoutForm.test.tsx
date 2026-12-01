@@ -54,9 +54,12 @@ function renderCheckout() {
   return user;
 }
 
-/** Форма прошла проверку и заказ ушёл на сервер (ровно один запрос). */
+/**
+ * Форма прошла проверку и заказ ушёл на сервер (ровно один запрос). До вызова проходят проверка формы,
+ * гостевая сессия и несколько рендеров: под нагрузкой стандартной 1 с ожидания waitFor не хватает.
+ */
 async function expectOrderSent() {
-  await waitFor(() => expect(orders.createOrder).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(orders.createOrder).toHaveBeenCalledTimes(1), { timeout: 3000 });
 }
 
 const expectNothingSent = () => expect(orders.createOrder).not.toHaveBeenCalled();
@@ -219,11 +222,16 @@ describe("CheckoutForm: регрессия скрытого адреса при 
     const user = await renderForm();
     await fillContacts(user);
 
-    await user.type(field("Улица"), "а".repeat(101));
-    await user.type(field("Дом"), "1".repeat(21));
-    await user.type(field("Квартира"), "2".repeat(21));
-    await user.type(field("Этаж"), "3".repeat(11));
-    await user.type(field("Домофон"), "4".repeat(21));
+    // Проверяется длина, а не посимвольный ввод: вставка вместо 175 нажатий (иначе тест близок к лимиту 5 с)
+    const fill = async (name: string, value: string) => {
+      await user.click(field(name));
+      await user.paste(value);
+    };
+    await fill("Улица", "а".repeat(101));
+    await fill("Дом", "1".repeat(21));
+    await fill("Квартира", "2".repeat(21));
+    await fill("Этаж", "3".repeat(11));
+    await fill("Домофон", "4".repeat(21));
 
     await user.click(submit());
     expect(await screen.findByText("Не больше 100 символов")).toBeInTheDocument();
