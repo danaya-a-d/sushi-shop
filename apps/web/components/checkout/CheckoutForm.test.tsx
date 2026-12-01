@@ -877,7 +877,7 @@ describe("CheckoutForm: отправка заказа", () => {
   it("предупреждение о демонстрационном магазине связано с кнопкой", async () => {
     seedCart(twoItems);
     await renderForm();
-    expect(submit()).toHaveAccessibleDescription(/заказы сохраняются как тестовые/);
+    expect(submit()).toHaveAccessibleDescription("Демонстрационный проект. Заказы не выполняются.");
   });
 });
 

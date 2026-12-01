@@ -74,7 +74,7 @@ export function OrderSummary({ total, action, alert, status }: OrderSummaryProps
         </Button>
       </div>
       <p id="checkout-demo-note" className="mt-2 text-xs opacity-60 md:text-sm">
-        Демонстрационный магазин: заказы сохраняются как тестовые, ресторан их не выполняет.
+        Демонстрационный проект. Заказы не выполняются.
       </p>
 
       {/* role="alert" озвучивается при появлении, поэтому элемент добавляется вместе с сообщением */}
