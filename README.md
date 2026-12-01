@@ -31,9 +31,10 @@ fulfils them.
   unavailable products and empty results.
 - **Responsive layouts** for mobile, tablet and desktop, semantic HTML and accessible interactive elements (the cart
   is a native `<dialog>`).
-- **Tested**: 440 frontend unit/component tests (Vitest, React Testing Library), 330+ backend unit and API
-  end-to-end tests against a real PostgreSQL test database, and browser end-to-end tests of the checkout (Playwright)
-  on a production build with the real API and a separate database.
+- **Tested**: 450+ frontend unit/component tests (Vitest, React Testing Library), 330+ backend unit and API
+  end-to-end tests against a real PostgreSQL test database, and browser end-to-end tests of the storefront and checkout
+  (Playwright) on a production build with the real API and a separate database. All of them run in GitHub Actions on
+  every push and pull request.
 
 ## Tech stack
 
@@ -43,7 +44,7 @@ fulfils them.
 | Backend | NestJS 12, Prisma 7 (`@prisma/adapter-pg`), PostgreSQL, TypeScript (ESM) |
 | Database | PostgreSQL 18 — local Docker Compose, [Neon](https://neon.com) in production |
 | Testing | Vitest, React Testing Library, Supertest API e2e tests, Playwright browser e2e tests |
-| Tooling | pnpm workspaces (monorepo), ESLint, oxlint, Docker Compose |
+| Tooling | pnpm workspaces (monorepo), ESLint, oxlint, Docker Compose, GitHub Actions |
 | Deployment | Vercel Services (Next.js + NestJS in one project and domain), Neon |
 
 ## Architecture
@@ -87,26 +88,32 @@ web (server components) ──► api, through a Vercel Service Binding
 - Guest checkout: server-side order creation, idempotent retries, order page for the owner.
 - Vercel Services deployment (Next.js + NestJS under one domain) with Neon.
 - KZT money model, versioned Prisma migrations, repeatable seed scripts.
+- CI on every push and pull request: lint, type checks, migrations on a clean database, unit, API e2e and browser e2e
+  tests, builds.
 
 **In development**
 
-- Test payment integration.
+- Production readiness (stage 7): the rollout of the server-side orders to Production follows a runbook in
+  [`docs/orders-architecture.md`](docs/orders-architecture.md).
 
 **Known limitations**
 
 - The shop is a demo: placed orders are stored as test orders and nobody prepares or delivers them; the checkout and
-  the order page say so.
+  the order page say so. Test orders are kept for 30 days and deleted manually (see
+  [Demo orders and personal data](#demo-orders-and-personal-data)).
 - The promo-code field is shown but inactive, and "pay by card on the website" is not offered yet.
 - The pickup address and opening hours are not configured yet (the order page says "Самовывоз из ресторана").
 - Next.js image optimization is temporarily disabled (`images.unoptimized`), because `/_next/image` does not work under
   Vercel Services Beta yet; images are served as-is.
 
-**Planned**
+**Planned** (in this order)
 
-- Customer registration and sign-in, with guest checkout still available.
-- Customer account with profile and order history, including linking earlier guest orders.
-- Admin panel: order and status management, catalog and availability management.
-- Separate order and payment statuses with a test online payment provider confirmed on the server.
+1. Test online payment: a payment provider sandbox, webhooks confirmed on the server, payment status separate from
+   the order status.
+2. Customer registration and sign-in, with guest checkout still available; an account with order history, including
+   linking earlier guest orders.
+3. Admin panel: products and availability, orders and statuses, users, role-based access.
+4. Final testing and polish.
 
 ## Running locally
 
@@ -144,9 +151,13 @@ pnpm --filter api db:clean:demo     # remove only the demo products
 
 ### Checks
 
+The same checks run in GitHub Actions on every push and pull request
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), each job with its own PostgreSQL container: migrations are
+applied to a clean database and checked against `schema.prisma` before the tests.
+
 ```bash
-pnpm --filter web lint && pnpm --filter web test
-pnpm --filter api lint && pnpm --filter api test
+pnpm --filter web lint && pnpm --filter web typecheck && pnpm --filter web test
+pnpm --filter api lint && pnpm --filter api typecheck && pnpm --filter api test
 pnpm --filter api test:e2e          # needs the local PostgreSQL; uses a separate `*_test` database
 pnpm --filter web build && pnpm --filter api build
 ```
@@ -168,6 +179,22 @@ Prices in the seed data are whole tenge and are stored in minor units (`priceMin
 scripts are idempotent (upserts) and never run automatically on deployment. The database safeguards (CHECK
 constraints) are described in `apps/api/prisma/schema.prisma`.
 
+## Demo orders and personal data
+
+Orders contain a name, a phone number and, for courier delivery, an address. A note under the checkout button says
+that the project is a demo and orders are not fulfilled. The retention period is 30 days, and the owner deletes older
+orders manually: there is no schedule, so an order may stay longer than 30 days until the next cleanup.
+
+```bash
+pnpm --filter api db:purge:orders            # preview: counts only, nothing is changed
+pnpm --filter api db:purge:orders --apply    # delete unpaid orders older than 30 days and expired empty guest sessions
+```
+
+`--older-than-days=N` changes the limit. Only orders without money involved are deleted (payment on delivery, payment
+status `UNPAID`), so paid and online-payment orders are never removed by it. The command prints only the database host
+and name and the counts. Details:
+[`docs/orders-architecture.md`](docs/orders-architecture.md), "Personal data and demo orders".
+
 ## Deployment (Vercel Services)
 
 The site is **one Vercel project with two services** (see [`vercel.json`](vercel.json)): `web` (`apps/web`, Next.js)
@@ -188,7 +215,7 @@ Notes from running NestJS on Vercel Services:
 
 | Variable | Value | Used by |
 | --- | --- | --- |
-| `DATABASE_URL` | Neon connection string with `sslmode=require` (the *pooled* host is recommended for serverless) | `api`; also needed at build time for `prisma generate` |
+| `DATABASE_URL` | Neon connection string, *pooled* host, `sslmode=verify-full` (see [`docs/orders-architecture.md`](docs/orders-architecture.md), "Connection strings") | `api`; also needed at build time for `prisma generate` |
 | `API_PREFIX` | `/api` | `api` (route prefix) and `web` (server requests) |
 | `ENABLE_EXPERIMENTAL_COREPACK` | `1` | build (uses the pinned `pnpm@12.11.2`) |
 

@@ -26,14 +26,17 @@ just to showcase technologies.
 
 ## Planned development
 
-Not implemented yet, but the current architecture must stay compatible with:
+Not implemented yet, but the current architecture must stay compatible with them. Approved order of the stages
+(details in `docs/orders-architecture.md`, "Stages"):
 
-- customer registration and sign-in, while guest checkout keeps working;
-- a customer account with profile and order history, including safe linking of earlier guest orders (never by
-  matching name, phone or email alone);
-- roles CUSTOMER and ADMIN with access control enforced on the backend;
-- an admin panel sized for a small shop: order and status management, catalog and availability management;
-- test online payment with server-side payment confirmation; order status and payment status are managed separately.
+1. Stage 8: test online payment with server-side payment confirmation (provider sandbox, webhooks); order status and
+   payment status are managed separately. Status changes go through one transition module and are recorded as
+   `OrderEvent` (see "Requirements for the payment stage").
+2. Stage 9: customer registration and sign-in while guest checkout keeps working; a customer account with profile and
+   order history, including safe linking of earlier guest orders (never by matching name, phone or email alone).
+3. Stage 10: roles CUSTOMER and ADMIN with access control enforced on the backend; an admin panel sized for a small
+   shop: products and availability, orders and statuses, users.
+4. Stage 11: final testing and polish.
 
 Do not build these ahead of time; only avoid decisions that would block them.
 
@@ -102,7 +105,10 @@ The cart is implemented as a CartDrawer (native `<dialog>`, opened from the Head
   Integration tests and migration checks use an isolated test database.
 - Do not change Vercel production settings, environment variables or secrets, and do not deploy, push or open PRs
   without explicit permission.
-- Do not disable tests or checks.
+- Do not disable tests or checks. CI (`.github/workflows/ci.yml`) runs them on every push and pull request
+  without secrets.
+- Demo orders contain personal data: the retention period is 30 days, and the owner deletes older unpaid orders
+  manually (`db:purge:orders`, no schedule; see `docs/orders-architecture.md`, "Personal data and demo orders").
 
 ## Frontend implementation
 
@@ -118,7 +124,8 @@ The UI follows an existing design reference.
 Implemented: homepage, catalog, product detail, about page, cart (CartDrawer) with price re-validation against the
 API, guest checkout with server-side orders (guest session, idempotency, safe retries) and the order page.
 
-Next: stage 7 (documentation), then the features listed in "Planned development".
+Current: stage 7 (production readiness: stable tests, CI, documentation, personal data of demo orders, then the merge
+and the rollout by the runbook). Next: the stages listed in "Planned development".
 
 ## Communication
 

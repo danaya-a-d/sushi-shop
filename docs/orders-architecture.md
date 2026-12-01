@@ -246,8 +246,8 @@ Two layers, no Redis:
 The per-session limit does not stop an attacker who creates many sessions; that is what the WAF rule covers.
 
 **Preview deployments.** Vercel documentation does not state whether WAF custom and rate limit rules apply to Preview
-deployments or how they interact with Deployment Protection. This must be verified on a real Preview deployment, not
-assumed; until then the WAF rule is only considered verified for Production.
+deployments or how they interact with Deployment Protection, so this was tested on a real Preview deployment: the rule
+counts and limits Preview traffic (see "Preview tests" below). On Production the rule is enabled at the merge.
 
 ## Platform protection: Vercel WAF
 
@@ -535,9 +535,68 @@ Performed by the owner, in this order:
 
 ## Order and payment status
 
-`POST /orders` always sets `status = NEW` and `paymentStatus = UNPAID`; clients cannot set statuses. Status transition
-rules (admin stage) and a `Payment` table for online payments confirmed by provider webhooks (payment stage) are added
-later.
+`POST /orders` always sets `status = NEW` and `paymentStatus = UNPAID`; clients cannot set statuses. `OrderStatus` and
+`PaymentStatus` are separate enums and stay separate: payment confirms money, the order status describes fulfilment.
+
+### Requirements for the payment stage (stage 8)
+
+The provider and the exact payment flow are chosen before stage 8 starts (a sandbox with KZT support, a hosted payment
+page and signed webhooks). Whatever the provider, stage 8 follows these rules so that accounts (stage 9) and the admin
+panel (stage 10) build on it without rework:
+
+1. **One place for status transitions.** A server module defines the allowed transitions of `status` and
+   `paymentStatus` and applies them inside a transaction with a row lock on the order. Webhooks, the reconciliation
+   job and later the admin panel change statuses only through it; no handler writes a status directly. An impossible
+   transition (for example `CANCELLED` → `PAID`) is rejected and recorded, not applied.
+2. **`OrderEvent` history from the start.** Every transition writes an event: order, type, old and new value, source
+   (`system`, `webhook`, later `admin` with the user), time. The admin panel shows this history, so it has to exist
+   before the first payment status changes.
+3. **Webhooks.**
+   - The signature is verified on the raw request body (a separate body parser setting for this route only); the
+     route is exempt from the `Origin` check, which is meant for browsers.
+   - Idempotent: the provider event id is stored with a unique constraint, so a repeated delivery changes nothing and
+     still gets 2xx.
+   - Events can arrive late or out of order: the handler applies only transitions allowed from the current state.
+   - Refund events from the provider are handled (`REFUNDED`); starting a refund from the admin panel is stage 10.
+4. **Starting a payment** is idempotent like `POST /orders` (a key per attempt; a repeated request returns the same
+   payment session), and only the order owner (`ownedBy`) can start it. Amount and currency come from the order in
+   the database, never from the client.
+5. **Reconciliation and expiry of unpaid orders.** A scheduled job, not the browser, closes the gaps:
+   - payments still `PENDING` after a set time are checked against the provider API (a lost webhook);
+   - online orders that stay unpaid past a deadline are cancelled through the same transition module.
+
+   The job is idempotent and safe to run concurrently with webhooks (the row lock decides). It never deletes orders.
+6. **Preview.** Preview deployments are behind Deployment Protection, so provider webhooks need an agreed way through
+   (for example Protection Bypass for Automation). This is a Vercel settings change and is decided with the owner;
+   locally, events are forwarded by the provider's CLI.
+
+## Personal data and demo orders
+
+The shop is a demo: orders are stored for real, but nobody fulfils them. Name, phone and address in an order are still
+personal data, so:
+
+- **The customer is told before submitting.** One unobtrusive note under the submit button (linked to it with
+  `aria-describedby`): «Демонстрационный проект. Заказы не выполняются.» The order page says the same.
+- **Retention period: 30 days, cleanup is manual.** Older orders are deleted by the owner with a manual command; there
+  is deliberately no schedule and no automatic deletion of all orders. 30 days is the established retention period,
+  not a guarantee that an order disappears exactly when it expires: it stays until the next manual run.
+
+  ```bash
+  pnpm --filter api db:purge:orders                        # preview: what would be deleted (nothing is changed)
+  pnpm --filter api db:purge:orders --apply                # delete unpaid orders older than 30 days
+  pnpm --filter api db:purge:orders --older-than-days=7 --apply
+  ```
+
+  - One transaction: orders older than the limit (their items by cascade), then guest sessions that have expired and
+    have no orders left. Sessions still in use are kept.
+  - **Only orders without money involved**: payment on delivery (`CASH`, `CARD_ON_DELIVERY`, listed explicitly) and
+    payment status `UNPAID`. Orders with an online payment method (stage 8) or any other payment status (`PENDING`,
+    `PAID`, `FAILED`, `REFUNDED`) are never deleted by it, and their expired guest session is kept too. Retention
+    of paid orders (accounting) is decided at stage 8 together with the payment records.
+  - The command prints the database host and name and the counts only: no personal data, no connection string.
+  - For Neon it is run by the owner with the direct connection string set only for the command, like migrations.
+- **Personal data never reaches logs or caches**: the API does not log request bodies, and the order page loads the
+  order in the browser (see "Frontend: order submission and result page").
 
 ## Frontend: checkout options (stage 6a)
 
@@ -644,7 +703,8 @@ build of Next.js with NestJS against a separate local database `<db>_e2e_test` (
 run, orders and sessions removed after it): pickup from a product card, courier, reload and Back, owner versus another
 browser session, cross-tab cart update, double submit, a lost 201, an unknown outcome resolved after a reload and
 `409 CART_CHANGED`, plus the homepage menu and the minimum quantity on checkout. Chromium is the main engine; the
-`@smoke` scenario can also run in Firefox and WebKit with `E2E_ALL_BROWSERS=1`.
+`@smoke` scenario can also run in Firefox and WebKit with `E2E_ALL_BROWSERS=1`. All suites run in CI on every push
+(see "Continuous integration").
 
 **Preview.** Verified on Preview (isolated Neon Preview branch): a pickup and a courier order from the browser, owner
 access by cookie (`GET /api/orders/:id` is 404 without the cookie and from another session), an idempotent replay with
@@ -654,6 +714,21 @@ desktop widths. Fixes from the manual check: the homepage menu and the checkout 
 into the static shell; in the cart drawer and on checkout the quantity cannot go below 1 (removal only by the delete
 button, the catalog keeps removing at 0); narrow cart items and summary footers choose their layout by container
 width.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push, every pull request and manually (`workflow_dispatch`), with no
+secrets and no access to Neon, Vercel or Production:
+
+| Job | Checks |
+| --- | --- |
+| API | `prisma generate`, migrations on the clean container database and `prisma migrate diff` against `schema.prisma`, oxlint, `tsc`, unit tests, API e2e tests, build |
+| Web | ESLint, `next typegen` + `tsc`, unit and component tests |
+| Browser E2E | Playwright (Chromium) on a production build of Next.js with the real API |
+
+The API and browser E2E jobs get their own PostgreSQL 18 container. The test suites create their databases
+(`*_test`, `*_e2e_test`) from `DATABASE_URL`, apply the migrations to them (`prisma migrate deploy`) and refuse any
+other name or a non-local host for the browser tests.
 
 ## Stages
 
@@ -666,4 +741,8 @@ width.
 | 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
 | 6b | Frontend: order submission, retries, order result page | done (Preview verified, see "Frontend: order submission and result page") |
-| 7 | Documentation | — |
+| 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; then the merge and the rollout (runbook) | in progress |
+| 8 | Test online payment: provider sandbox, webhooks, payment statuses, reconciliation (see "Requirements for the payment stage") | — |
+| 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
+| 10 | Admin panel: products, orders and statuses, users, role-based access | — |
+| 11 | Final testing and polish | — |
