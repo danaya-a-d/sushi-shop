@@ -86,14 +86,16 @@ web (server components) ──► api, through a Vercel Service Binding
 - Catalog API with filtering and cursor pagination; real data from PostgreSQL.
 - Cart with price/availability re-validation; checkout form with validation.
 - Guest checkout: server-side order creation, idempotent retries, order page for the owner.
-- Vercel Services deployment (Next.js + NestJS under one domain) with Neon.
+- Vercel Services deployment (Next.js + NestJS under one domain) with Neon: released to Production on 2026-12-01
+  (stage 7). Functions run in `fra1` next to the database, the application connects through the Neon pooler with
+  `sslmode=verify-full`, and a Vercel WAF rate limit protects order and guest session creation.
 - KZT money model, versioned Prisma migrations, repeatable seed scripts.
 - CI on every push and pull request: lint, type checks, migrations on a clean database, unit, API e2e and browser e2e
   tests, builds.
 
-**In development**
+**Next**
 
-- Production readiness (stage 7): the rollout of the server-side orders to Production follows a runbook in
+- Test online payment (stage 8), see "Planned" below and "Requirements for the payment stage" in
   [`docs/orders-architecture.md`](docs/orders-architecture.md).
 
 **Known limitations**
@@ -228,7 +230,9 @@ runtime, so product pages that cannot be pre-rendered at build time are rendered
 `WEB_ORIGINS` and `POSTGRES_*` are not needed on Vercel. Real connection strings live only in Vercel settings and in a
 local `.env`; they are never committed.
 
-**Database (Neon).** Migrations and seeds are run manually, never as part of a deployment:
+**Database (Neon).** Migrations and seeds are run manually by the owner, never as part of a deployment. For Production
+the order of steps (backup branch, checks, migration before the code, redeploy check, merge) and the PowerShell commands
+with the Neon CLI are in "Migration rollout runbook" in [`docs/orders-architecture.md`](docs/orders-architecture.md):
 
 ```bash
 DATABASE_URL=<direct, non-pooled url> pnpm --filter api db:deploy   # migrations

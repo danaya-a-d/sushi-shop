@@ -200,8 +200,11 @@ server-side origin check:
 
 The request's own origin is **not** derived from `Host` or `X-Forwarded-*`: request headers are not proof of the
 site's address. A legitimate domain missing from the list gets a 403 instead of granting extra access; additional
-domains (a custom domain, other production aliases) are added to `WEB_ORIGINS`. Whether the system variables reach
-the API service on Vercel Services must be verified on a Preview deployment.
+domains (a custom domain, other production aliases) are added to `WEB_ORIGINS`. The system variables reach the API
+service on Vercel Services: verified on Preview and on Production (2026-12-01: `POST /api/guest-session` from
+`sushi-shop-jet.vercel.app` 204, with a foreign `Origin` 403). `WEB_ORIGINS` is not set on Vercel. The alias
+`sushi-shop-danaya-a-ds-projects.vercel.app` is not in the list and gets 403 on mutations; it is behind Vercel
+Authentication and not used by customers.
 
 Both checks run before the body is parsed. Rejected requests get 403 `FORBIDDEN_ORIGIN` or 415
 `UNSUPPORTED_MEDIA_TYPE`.
@@ -234,7 +237,7 @@ order data. The client side is described in "Frontend: order submission and resu
 Two layers, no Redis:
 
 1. **Vercel WAF**: `POST` to exactly `/api/orders` or `/api/guest-session`, 40 requests per 10 minutes per IP,
-   action 429. Active on Preview; Production gets it at the merge. The exact rule, the reasoning and the test results
+   action 429. Active on Production and Preview since 2026-12-01. The exact rule, the reasoning and the test results
    are in "Platform protection: Vercel WAF" below. WAF 429 responses do not use our error format and carry no
    `Retry-After` (see there).
 2. **Per guest session in the database: strict, not approximate.** Order creation runs in a transaction that first
@@ -247,7 +250,8 @@ The per-session limit does not stop an attacker who creates many sessions; that 
 
 **Preview deployments.** Vercel documentation does not state whether WAF custom and rate limit rules apply to Preview
 deployments or how they interact with Deployment Protection, so this was tested on a real Preview deployment: the rule
-counts and limits Preview traffic (see "Preview tests" below). On Production the rule is enabled at the merge.
+counts and limits Preview traffic (see "Preview tests" below). Production was tested the same way at the rollout
+(see "Production tests").
 
 ## Platform protection: Vercel WAF
 
@@ -270,18 +274,17 @@ project firewall settings, so this section is its source of truth: any change is
 
 ### The rule
 
-The active rule (`rule_rate_limit_order_and_guest_session_creation_ZzU8ut`, published with the Vercel CLI on
-2026-11-27):
+The active rule (`rule_rate_limit_order_and_guest_session_creation_ZzU8ut`): published for Preview with the Vercel CLI on
+2026-11-27, extended to Production on 2026-12-01 (Log first, then 429; firewall configuration version 4):
 
 ```json
 {
   "name": "Rate limit order and guest session creation",
-  "description": "Preview only, Log: POST /api/orders and POST /api/guest-session (exact paths), 40 requests per 600 s per IP",
+  "description": "Production and Preview, 429: POST /api/orders and POST /api/guest-session (exact paths), 40 requests per 600 s per IP",
   "active": true,
   "conditionGroup": [
     {
       "conditions": [
-        { "type": "environment", "op": "eq", "value": "preview" },
         { "type": "method", "op": "eq", "value": "POST" },
         {
           "type": "path",
@@ -302,10 +305,7 @@ The active rule (`rule_rate_limit_order_and_guest_session_creation_ZzU8ut`, publ
 }
 ```
 
-The description still says "Log": it was written for the Log stage and is updated together with the Production
-change at the merge.
-
-- **One group, AND.** `Preview AND POST AND the path is one of the set`. A `GET` never matches, and neither does any
+- **One group, AND.** `POST AND the path is one of the set`. A `GET` never matches, and neither does any
   other path: the catalog, `/checkout/options` and `GET /orders/:id` stay outside the limit. Both paths share one
   counter per IP.
 - **Exact set of paths (`inc`), not a prefix (`pre`).** The limit is meant for order and session creation only.
@@ -320,9 +320,14 @@ change at the merge.
   The WAF documentation states that "All operators are case insensitive". The Preview tests confirm it: `/api/Orders`
   and `/api/orders/` were counted and limited. Firewall Traffic records the path as sent, without normalization.
   Express routing is not changed.
-- **Environment condition: Preview only, for now.** The WAF configuration is project-wide, so without this condition
-  the rule would also apply to Production. Production gets the rule at the merge (see the runbook), when its code
-  has these routes.
+- **No environment condition: Production and Preview.** The WAF configuration is project-wide, and Hobby allows one
+  rate limit rule, so one rule covers both environments and every host of the project (the production domain, its
+  aliases, Preview and deployment URLs).
+  - Until the merge the rule had an `environment = preview` condition, because Production had no such routes yet.
+  - The counter appears to be shared by one IP across hosts: a test series on Production also limits that IP on
+    Preview until the window ends.
+  - The only `POST` routes of the API are these two; every other route is `GET`, and the web app has no server
+    actions. A new mutation route needs its own decision about the limit.
 - **Deployment Protection runs before the custom WAF rules.** Requests stopped by it never reach the rule; tests on
   protected Preview deployments use a share link.
 - **Limit: 40 per 10 minutes.**
@@ -399,6 +404,28 @@ None of the responses set the guest cookie, and no orders or sessions were creat
    Firewall Traffic: 48 `allow` and **5 `rate-limit`**, all 5 from the rule, on the Preview host. The 2 Production
    requests are `allow`.
 
+### Production tests (2026-12-01)
+
+The same no-write series on `sushi-shop-jet.vercel.app`, after the `environment` condition was removed. No orders or
+sessions were created (checked in the database afterwards).
+
+1. **Log** (version 3, 17:48 UTC, 46 matching requests from one IP):
+   - 40 × `/api/orders` plus `/api/Orders`, `/api/ORDERS` and `/api/orders/`: 401;
+   - 3 × `/api/guest-session` with a foreign `Origin`: 403;
+   - nothing was blocked; the controls (`GET /api/products`, `/api/checkout/options`, `/`, `GET /api/orders/:id`,
+     `POST /api/orders/:id`, `POST /api/orders-export`) answered normally.
+
+   Firewall Traffic: **6 `log`** (46 − 40), all from the rule, on the production host.
+2. **429** (version 4, a fresh window at 18:00 UTC):
+   - 37 × `/api/orders`: 401, and 3 × `/api/guest-session`: 403. All 40 reached the API.
+   - Then 2 × `/api/orders`, 1 × `/api/guest-session`, `/api/Orders` and `/api/orders/` got **429 from the WAF**, with
+     the same response as on Preview (`x-vercel-mitigated: deny`, no `Retry-After`).
+   - After the limit the controls answered normally (200 or the API's 404), and so did the pages.
+
+   Firewall Traffic: **6 `rate-limit`** (the 5 above and one more header check), all from the rule, on the production
+   host. 12 `deny` from the platform DDoS Mitigation earlier the same day came from a single unrelated address and
+   are not related to the rule.
+
 ## Databases and environments
 
 - Integration tests and migration checks use the isolated local `*_test` database.
@@ -446,7 +473,12 @@ Concurrency on the real pooled Preview connection is verified (see "Preview veri
   - Pooling is therefore not set up again. The stored secret has not been read back; the pooled concurrency test is
     the practical check.
 - **Preview** uses `sslmode=verify-full` since 2026-11-27 (see "Preview verification").
-- **Production** stays on its current string until the merge (see the runbook below).
+- **Production** uses the pooled host with `sslmode=verify-full` since 2026-12-01. The owner set it from
+  `neon connection-string … --pooled --ssl verify-full` (copied to the clipboard, never printed). Checked by a redeploy
+  of the previous Production code before the merge: the `pg` `sslmode` warning, logged on every cold start with the
+  old string, disappeared, and there were no connection errors.
+- Strings from `neon connection-string` also contain `channel_binding=require`, which has no effect with
+  node-postgres (see above).
 - Channel binding is not added to the code.
 
 ### Function region
@@ -454,11 +486,13 @@ Concurrency on the real pooled Preview connection is verified (see "Preview veri
 Neon runs in AWS eu-central-1 (Frankfurt). Vercel Functions run in `iad1` (Washington, D.C.) unless a region is
 configured, so every query crossed the Atlantic.
 - `vercel.json` sets `"regions": ["fra1"]`, the project-level default for all functions (`api` and `web`).
-- The Function Region in the Project Settings is not changed. `vercel.json` is read from the commit being deployed,
-  so only deployments built from this branch run in `fra1`.
-- **Production stays in `iad1` until the merge into `main`**, and gets `fra1` with the first Production deployment
-  after it (see the runbook).
+- The Function Region in the Project Settings is not changed. `vercel.json` is read from the commit being deployed.
+- **Production runs in `fra1` since the merge (2026-12-01)**: deployment data `regions: ["fra1"]`, `region=fra1` in
+  the logs (also for the internal requests from `web` to `api`), `x-vercel-id: fra1::fra1`. Warm catalog API
+  requests measured from the client: 0.5–0.65 s in `iad1`, 0.25–0.4 s in `fra1`.
 - The rollback is a revert of this line.
+- The `region` field of the runtime logs shows the entry region for requests through the public domain even when the
+  function runs elsewhere; the deployment data and `x-vercel-id` are the reliable signals.
 
 ### Preview verification (stage 5, 2026-11-27)
 
@@ -492,46 +526,81 @@ configured, so every query crossed the Atlantic.
 6. **Test data in Neon Preview:** 12 orders from the two concurrency runs (#3–#14), plus orders #1 and #2 from
    the stage 3 and 4 smoke tests. The test guest sessions expire on their own and are not deleted.
 
-### Production rollout runbook (deferred until the merge into `main`, after the frontend checkout)
+### Migration rollout runbook (Production)
 
-Performed by the owner, in this order:
+Used for the stage 7 rollout and kept for later migrations. Rules: the migration is additive and applied **before**
+the code that needs it; nothing else is deployed to `main` from the backup to the merge; every write to Neon
+Production, every Vercel change and the merge get a separate approval from the owner.
 
-1. **Freeze:** no other deployments to `main` until step 9.
-2. **Recovery point:** create a Neon branch `pre-orders-migration` from Production.
-   - It is a copy of the data at that moment, not an automatic rollback.
-   - Restoring from it discards every write made after it (catalog edits, sessions, orders). So the time between
-     this step and the merge is kept short.
-   - After the new code has accepted real orders, a fix-forward migration is preferred to a restore.
-3. **Before the migration**, with the direct Production string (`sslmode=verify-full`, set only for the command, never
-   written to `.env`):
-   - `prisma migrate status` shows exactly one pending migration, `20261124000000_orders_guest_sessions`;
-   - `SELECT count(*) FROM "Order"` is 0. The migration itself also aborts, without changes, if orders exist.
-4. **Apply:** `pnpm --filter api db:deploy` with the same direct string.
-5. **After the migration:**
-   - `prisma migrate status` reports the schema as up to date;
-   - the current Production deployment still serves the catalog. The migration is additive and the old code does
-     not write orders.
-6. **If the migration fails:** do not delete data. Inspect the failed migration, then fix it and mark it with
-   `prisma migrate resolve`, or restore from step 2 (nothing has been written by the new code yet).
-7. **Production `DATABASE_URL`:** the pooled host with `sslmode=verify-full`. It applies to new deployments only; the
-   format has already been verified on Preview.
-8. **Merge** into `main` through a PR, then the Production deployment. It brings `"regions": ["fra1"]` from
-   `vercel.json`: Production moves from `iad1` to `fra1` at this point, not earlier.
-9. **Production checks:**
-   - the deployment data show `regions: ["fra1"]`, and the runtime logs show `region=fra1`;
-   - catalog, `/checkout/options` (including the CDN `s-maxage` hit), `POST /api/guest-session`;
-   - the WAF rule on Production:
-     - remove the `environment = preview` condition, in Log mode first, and update the description;
-     - run the same no-write series on the production domain;
-     - then switch to 429;
-   - whether to create a test order in the production database is decided at that point.
-10. **Cleanup:** delete `pre-orders-migration` after a period of stable operation.
+Commands for Windows PowerShell, with the Neon CLI (`neon login` done; project `small-truth-78767567`, database
+`sushi-shop`, role `sushi-shop_owner`). The connection string lives only in the process environment and is never
+printed or written to `.env`.
+
+1. **PR into `main`**: CI green on the pull request, no conflicts, no secrets in the diff.
+2. **Backup branch, right before the migration** (a copy of the data, not an automatic rollback; restoring discards
+   every later write, so steps 2–8 run without pauses; on Free the point-in-time history is only 6 hours):
+
+   ```powershell
+   neon branches create --project-id small-truth-78767567 --name pre-<migration> --parent production --no-compute
+   ```
+
+3. **Checks before the migration**, with the direct string:
+
+   ```powershell
+   Set-Location <repo>
+   $env:DATABASE_URL = (neon connection-string production --project-id small-truth-78767567 --database-name sushi-shop --role-name sushi-shop_owner --ssl verify-full) | Select-Object -Last 1
+   ([Uri]$env:DATABASE_URL).Host   # the direct host, without -pooler
+   pnpm --filter api db:status     # exactly the expected pending migration(s)
+   ```
+
+   Plus any data precondition of the migration (for stage 7: no rows in `Order`), checked in a `READ ONLY`
+   transaction. `prisma.config.ts` loads the root `.env` but does not override a variable that is already set, so the
+   host printed by `db:status` is the check that the command reaches the right database.
+4. **Apply**: `pnpm --filter api db:deploy`, then `pnpm --filter api db:status` ("Database schema is up to date"),
+   `Remove-Item Env:DATABASE_URL`. In Windows PowerShell 5.1 pnpm's stderr shows as `NativeCommandError`; the exit
+   code and the text decide.
+5. **After the migration**: the current Production still serves the catalog (old code, additive schema), no new
+   runtime errors.
+6. **If the migration fails**: do not delete data. Production keeps running the old code. Inspect what was applied,
+   then fix and mark it with `prisma migrate resolve`, or restore from the backup branch (nothing new has been
+   written by the new code yet).
+7. **Configuration changes** (environment variables) apply to new deployments only. Check them with a redeploy of the
+   current Production code before the merge (`vercel redeploy <current production deployment> --environment
+   production`), so a wrong value is found separately from the code change; rollback is Instant Rollback.
+8. **Merge** through a merge commit with the reviewed head (`gh pr merge --merge --match-head-commit <sha>`), then the
+   automatic Production deployment.
+9. **Checks**: READY, the production domain, the commit and the region; pages and API; `POST /api/guest-session`
+   from the production domain; ownership and origin checks without writes; runtime logs; the database is the
+   Production branch and the Preview branch is unchanged. A test order is placed only with the owner's approval and
+   deleted afterwards by a targeted script.
+10. **Rollback after the merge**: Instant Rollback to the previous Production deployment (it keeps its own environment
+    snapshot and works with the additive schema). After an Instant Rollback Vercel stops assigning the production
+    domain to new deployments automatically until a deployment is promoted again. Once the new code has accepted real
+    orders, fix forward instead of restoring the backup.
+11. **Cleanup**: the backup branch is deleted after a period of stable operation, with the owner's approval.
+
+### Production rollout, stage 7 (2026-12-01)
+
+| Step | Result |
+| --- | --- |
+| PR #4 | CI green on `pull_request` (migrations on a clean database, schema diff, 159 unit, 180 API e2e, 456 web unit, 10 browser E2E), no conflicts with `main` |
+| Before | Production `main` `696b455` in `iad1`: catalog only; `Order` and `OrderItem` empty, `GuestSession` missing; one pending migration |
+| Backup | Neon branch `pre-orders-migration` (`br-fragrant-feather-bacum0pw`) from `production` at 16:07:53 UTC, LSN `0/1E94548`, no compute. **Kept**; delete after a period of stable operation, with the owner's approval |
+| Migration | `20261124000000_orders_guest_sessions` applied by the owner at 16:59 UTC through the direct host with `verify-full`; status up to date; `GuestSession`, the new `Order` columns and the 4 CHECK constraints present; catalog unchanged (48 products, 8 categories); the old Production kept serving the catalog |
+| `DATABASE_URL` | Production record changed by the owner at 17:11 UTC (pooled host, `verify-full`); the Preview record unchanged |
+| Redeploy check | `dpl_3rvazit7En8SjycftdEw7ztFwWSo` (old code `696b455`, `iad1`): pages and API 200, no warnings or errors, the `sslmode` warning gone |
+| Merge | merge commit `61a8f69` at 17:17 UTC; Production deployment `dpl_HaciU1rmGznGx3dR1bEHMQuM3NVb`, READY, `fra1` |
+| Smoke checks | pages and API 200, unknown product 404; `/api/checkout/options` 200 with a CDN hit; `POST /api/guest-session` 204 with `HttpOnly; Secure; SameSite=Lax; Path=/api`; another session's order 404; `POST /api/orders` without a session 401; a foreign `Origin` 403; no runtime warnings or errors; the session was written to the Production branch, Preview unchanged |
+| Test orders | two pickup orders placed by the owner in the browser: server prices and totals, one guest session, no duplicate keys; the result page, a reload, the cart and access from another browser checked by the owner. Both deleted afterwards by a targeted script (one transaction, matched by id, number, total, session and item count; items by cascade); sessions and catalog kept |
+| WAF | rule extended to Production: Log, then 429 (see "Production tests") |
 
 ### Migration status
 
 | Migration | Local / test | Neon Preview | Neon Production |
 | --- | --- | --- | --- |
-| `20261124000000_orders_guest_sessions` | applied | applied | **not applied**: must be applied by the owner before the branch is merged into `main` |
+| `20261017000000_init` | applied | applied | applied |
+| `20261028000000_kzt_minor_units` | applied | applied | applied |
+| `20261124000000_orders_guest_sessions` | applied | applied | applied 2026-12-01 |
 
 ## Order and payment status
 
@@ -594,7 +663,8 @@ personal data, so:
     `PAID`, `FAILED`, `REFUNDED`) are never deleted by it, and their expired guest session is kept too. Retention
     of paid orders (accounting) is decided at stage 8 together with the payment records.
   - The command prints the database host and name and the counts only: no personal data, no connection string.
-  - For Neon it is run by the owner with the direct connection string set only for the command, like migrations.
+  - For Neon it is run by the owner with the direct connection string set only for the command, like migrations
+    (see "Migration rollout runbook", step 3).
 - **Personal data never reaches logs or caches**: the API does not log request bodies, and the order page loads the
   order in the browser (see "Frontend: order submission and result page").
 
@@ -735,14 +805,14 @@ other name or a non-local host for the browser tests.
 | # | Stage | Status |
 | --- | --- | --- |
 | 1 | API foundation: unified error format, request body limit, `GET /checkout/options` | done |
-| 2 | Migration, guest session, origin check | done (Preview verified) |
-| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview verified) |
-| 4 | `GET /orders/:id`, access check | done (Preview verified) |
-| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done on Preview (`verify-full`, `fra1`, concurrency, WAF 429 for Preview); Production steps follow the runbook at the merge |
-| 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview verified, see "Frontend: checkout options") |
-| 6b | Frontend: order submission, retries, order result page | done (Preview verified, see "Frontend: order submission and result page") |
-| 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; then the merge and the rollout (runbook) | in progress |
-| 8 | Test online payment: provider sandbox, webhooks, payment statuses, reconciliation (see "Requirements for the payment stage") | — |
+| 2 | Migration, guest session, origin check | done (Preview and Production verified) |
+| 3 | `POST /orders`: validation, pricing, transaction, idempotency, per-session limit | done (Preview and Production verified) |
+| 4 | `GET /orders/:id`, access check | done (Preview and Production verified) |
+| 5 | Infrastructure: WAF rule, connection settings (`verify-full`, pooling), function region, Preview checks; Production rollout runbook | done (Preview 2026-11-27, Production 2026-12-01) |
+| 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview and Production verified, see "Frontend: checkout options") |
+| 6b | Frontend: order submission, retries, order result page | done (Preview and Production verified, see "Frontend: order submission and result page") |
+| 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; the merge and the rollout (runbook) | done (released 2026-12-01, see "Production rollout, stage 7") |
+| 8 | Test online payment: provider sandbox, webhooks, payment statuses, reconciliation (see "Requirements for the payment stage") | next |
 | 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
 | 10 | Admin panel: products, orders and statuses, users, role-based access | — |
 | 11 | Final testing and polish | — |

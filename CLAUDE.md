@@ -124,8 +124,10 @@ The UI follows an existing design reference.
 Implemented: homepage, catalog, product detail, about page, cart (CartDrawer) with price re-validation against the
 API, guest checkout with server-side orders (guest session, idempotency, safe retries) and the order page.
 
-Current: stage 7 (production readiness: stable tests, CI, documentation, personal data of demo orders, then the merge
-and the rollout by the runbook). Next: the stages listed in "Planned development".
+Stage 7 (production readiness) is done: released to Production on 2026-12-01 by the runbook in
+`docs/orders-architecture.md` ("Migration rollout runbook"); Production runs in `fra1` with the Neon pooler and
+`verify-full`, and the WAF rate limit covers Production and Preview. Next: stage 8 (test online payment), then the
+other stages listed in "Planned development".
 
 ## Communication
 
