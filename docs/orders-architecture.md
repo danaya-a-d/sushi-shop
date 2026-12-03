@@ -646,7 +646,7 @@ starts; the sub-stage does not begin with an assumption in its place.
 | --- | --- | --- |
 | Scheduler for reconciliation and expiry | 8d | Vercel Schedules or Cron on the Hobby plan (available frequency), the protected internal endpoint and its secret; until then reconciliation runs only on `postLink` and `GET /orders/:id`. A Vercel settings change |
 | Provider notifications on Preview | 8b (Preview checks of `postLink`) | How `postLink` reaches a Preview deployment behind Deployment Protection (for example Protection Bypass for Automation) and whether the WAF rule leaves the notification path alone. A Vercel settings change |
-| Retention of online orders | 8a (schema of `Payment` and `PaymentOperation`) | Whether test online orders are deleted after 30 days like the other demo orders, or their personal data is removed while amounts, payment records and `OrderEvent` history are kept; how `db:purge:orders` treats them |
+| Retention of online orders | 8a (schema of `Payment` and `PaymentOperation`) | **Decided 2026-12-03**, see "Personal data and demo orders", "Online orders (stage 8)" |
 
 ### Payment status model
 
@@ -775,9 +775,11 @@ sent in `data` and checked on every status answer.
 
 **`postLink`**: method, format, retries and signature are not documented and could not be observed locally (the bank
 cannot reach `localhost`); they are checked on Preview. Handling: the route is
-`POST /api/payments/halyk/notify/:paymentId`, exempt from the `Origin` check; `secret_hash` (random per attempt, stored as a hash) is compared in constant time; the
-body is never logged (it carries the customer's name, email, phone, IP and card mask); the status is then read from the
-status API. Retries are not guaranteed, so reconciliation does not depend on it.
+`POST /api/payments/halyk/notify/:paymentId`, exempt from the `Origin` check; `secret_hash` (random per attempt,
+stored as a hash) is compared in constant time; the body is never logged (it carries the customer's name, email, phone, IP and card mask); the status is then read from the
+status API. Retries are not guaranteed, so reconciliation does not depend on it. Every received notification is
+recorded in `PaymentWebhookEvent` (payment, time, whether `secret_hash` matched, the processing result, a hash of the
+body; never the body itself), so repeated and late deliveries stay visible.
 
 **Personal data from the bank** (name, email, phone, IP, card mask in `postLink` and status answers) is neither stored
 nor logged; only the transaction id, statuses, codes and amounts are kept.
@@ -830,11 +832,23 @@ personal data, so:
   - **Only orders without money involved**: payment on delivery (`CASH`, `CARD_ON_DELIVERY`, listed explicitly) and
     payment status `UNPAID`. Orders with an online payment method (stage 8) or any other payment status (`PENDING`,
     `AUTHORIZED`, `PAID`, `FAILED`, `CANCELLED`, `REFUNDED`) are never deleted by it, and their expired guest session
-    is kept too. Retention of online orders is decided before stage 8a (see "Decisions required before
-    implementation").
+    is kept too. This command stays as it is in stage 8.
   - The command prints the database host and name and the counts only: no personal data, no connection string.
   - For Neon it is run by the owner with the direct connection string set only for the command, like migrations
     (see "Migration rollout runbook", step 3).
+- **Online orders (stage 8), decided 2026-12-03.** A policy for the sandbox/demo; it is reviewed before real payments.
+  - An online order whose payment is **final** is kept for **at least 90 days after the payment became final**. Final
+    means: the order's payment status is `PAID`, `FAILED`, `CANCELLED` or `REFUNDED`, and the order has no open
+    attempt, no active authorization (`AUTHORIZED`), no unfinished bank operation and no operation in `UNKNOWN`. The
+    time the payment became final is stored on the order, so the 90 days are counted from it, not from `createdAt`.
+  - An order with an active authorization, an unfinished bank operation or an operation in `UNKNOWN` is **never
+    deleted** until its state is reliably resolved through the bank's status API (or by the owner).
+  - After the 90 days a **separate manual cleanup** may delete such orders together with their related records. There
+    is no automatic or scheduled cleanup of online orders.
+  - `Payment`, `PaymentOperation`, `PaymentWebhookEvent` and `OrderEvent` are never deleted on their own, only
+    together with their order in that cleanup.
+  - The payment deadline (30 minutes) cancels an unpaid online order through the transition module; it **never
+    deletes** the order.
 - **Personal data never reaches logs or caches**: the API does not log request bodies, and the order page loads the
   order in the browser (see "Frontend: order submission and result page").
 
