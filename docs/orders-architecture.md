@@ -776,8 +776,9 @@ sent in `data` and checked on every status answer.
 **`postLink`**: method, format, retries and signature are not documented and could not be observed locally (the bank
 cannot reach `localhost`); they are checked on Preview. Handling: the route is
 `POST /api/payments/halyk/notify/:paymentId`, exempt from the `Origin` check; `secret_hash` (random per attempt,
-stored as a hash) is compared in constant time; the body is never logged (it carries the customer's name, email, phone, IP and card mask); the status is then read from the
-status API. Retries are not guaranteed, so reconciliation does not depend on it. Every received notification is
+stored as a hash) is compared in constant time; the body is never logged (it carries the customer's name, email,
+phone, IP and card mask); the status is then read from the status API. Retries are not guaranteed, so reconciliation
+does not depend on it. Every received notification is
 recorded in `PaymentWebhookEvent` (payment, time, whether `secret_hash` matched, the processing result, a hash of the
 body; never the body itself), so repeated and late deliveries stay visible.
 
