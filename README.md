@@ -110,8 +110,8 @@ web (server components) ──► api, through a Vercel Service Binding
 
 **Planned** (in this order)
 
-1. Test online payment: a payment provider sandbox, webhooks confirmed on the server, payment status separate from
-   the order status.
+1. Test online payment through the Halyk ePay sandbox: the bank's payment page, payment confirmed on the server through
+   the bank's status API, payment status separate from the order status.
 2. Customer registration and sign-in, with guest checkout still available; an account with order history, including
    linking earlier guest orders.
 3. Admin panel: products and availability, orders and statuses, users, role-based access.
