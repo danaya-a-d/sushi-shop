@@ -601,6 +601,8 @@ printed or written to `.env`.
 | `20261017000000_init` | applied | applied | applied |
 | `20261028000000_kzt_minor_units` | applied | applied | applied |
 | `20261124000000_orders_guest_sessions` | applied | applied | applied 2026-12-01 |
+| `20261204000000_payment_enum_values` | applied | — | — |
+| `20261204000100_payments_foundation` | applied | — | — |
 
 ## Order and payment status
 
@@ -682,9 +684,15 @@ starts; the sub-stage does not begin with an assumption in its place.
 
 ### Payment attempts, deadlines and late payments
 
-- **One `Payment` row per attempt**, with its own `invoiceId`. At most one open attempt per order (partial unique
-  index). A new attempt is allowed only after the previous one is final (`FAILED` or `EXPIRED`) and before the order's
-  payment deadline.
+- **One `Payment` row per attempt**, with its own `invoiceId`. A new attempt is allowed while the order is `NEW` and
+  before its payment deadline, when no attempt is open (`PENDING`, `AUTHORIZED`) and no money was ever held, charged
+  or refunded on the order (`checkStartAttempt`). A declined attempt whose token is still valid does not block a new
+  one: the customer may retry right away.
+- **Money reported by the bank is always recorded**, even when it is a double payment (money arrives on an old
+  attempt while another attempt already holds money). The transition module flags it as `DUPLICATE_PAYMENT` in
+  `OrderEvent`; releasing the extra money (cancel or refund) is stage 8b. For this reason the database allows at most
+  one `PENDING` attempt per order (partial unique index), not one `AUTHORIZED`: an index must never block recording
+  what the bank already did.
 - **Payment token: 20 minutes.** An attempt the customer abandoned leaves no trace at the bank (cancelling on the
   bank's page does not register anything and calls neither `backLink` nor `failureBackLink`). It is closed as
   `EXPIRED` when the status API still answers 102 after the token expired (with a margin: 21–25 minutes). After expiry
@@ -701,11 +709,15 @@ starts; the sub-stage does not begin with an assumption in its place.
 ### Bank operations: charge, cancel, refund
 
 Every operation goes through a `PaymentOperation` journal: payment, type (`CHARGE`, `CANCEL`, `REFUND`), status
-(`REQUESTED`, `SUCCEEDED`, `FAILED`, `UNKNOWN`), bank code, attempts, times.
+(`REQUESTED`, `SUCCEEDED`, `FAILED`, `UNKNOWN`), bank code, number of status checks, times.
 
-- The operation is recorded as `REQUESTED` in a database transaction **before** the request to the bank. A repeated
-  call returns the existing operation and sends nothing. Partial unique indexes allow at most one unfinished operation
-  of a type per payment and at most one successful charge and one successful refund.
+- The operation is recorded as `REQUESTED` in a database transaction **before** the request to the bank; that
+  transaction is committed, and the request to the bank runs **outside any database transaction and without row
+  locks**. The outcome is written by a new transaction. A request is sent once per operation: after `FAILED` a new
+  operation is created.
+- A repeated call of the same type returns the existing unfinished or successful operation and sends nothing. Partial
+  unique indexes allow **at most one unfinished operation of any type per payment** (charge, cancel and refund never
+  run in parallel) and at most one successful operation of each type (full refunds only in stage 8).
 - The bank is not relied on to deduplicate: a repeated charge or cancel answered `success` again, a repeated refund
   answered code 1609 (see "Sandbox checks").
 - **Timeout, network error, 5xx, code 1609 or a non-final code**: the operation becomes `UNKNOWN` and is **not resent**.
@@ -735,6 +747,43 @@ attempt id in `data`.
 - **When it runs**: on `postLink`; on `GET /orders/:id` for an order in `PENDING` or `AUTHORIZED` (rate-limited); and
   in the scheduled job for attempts past the token lifetime, operations in `UNKNOWN` and orders past the deadline.
   The scheduler is decided before stage 8d (see "Decisions required before implementation").
+
+### Implementation: stage 8a
+
+Schema, `OrderEvent` and the transition module; no endpoints and no provider yet (stage 8b).
+
+- **Migrations.** `20261204000000_payment_enum_values` adds `PaymentMethod.ONLINE_CARD` and
+  `PaymentStatus.AUTHORIZED`/`CANCELLED` on its own: a value added with `ALTER TYPE … ADD VALUE` cannot be used in the
+  same transaction, and the next migration refers to them in CHECK constraints. `20261204000100_payments_foundation`
+  adds `Payment`, `PaymentOperation`, `PaymentWebhookEvent`, `OrderEvent`, the nullable `Order.paymentDueAt` and
+  `Order.paymentFinalizedAt`, the sequence `Payment_invoice_seq`, partial unique indexes and CHECK constraints (listed
+  in the comments of the models in `schema.prisma`). Both only add: existing orders keep their values and pass the
+  new constraints (checked on a database with existing orders before applying them).
+- **Partial unique indexes are plain SQL in the migration**, like the CHECK constraints. Prisma 7.10 has them only
+  behind the `partialIndexes` preview feature, and with it `migrate diff` reported the index as changed on every run,
+  because PostgreSQL stores the predicate in a normalized form (`status = ANY (ARRAY[…])`). Without the preview
+  feature Prisma ignores these indexes, and the CI check "schema matches the migrations" stays clean (checked three
+  times in a row on a fresh database and after an upgrade).
+- **Online payment is stored but not offered.** `PAYMENT_METHOD_CODES` covers every `PaymentMethod` (orders with any
+  method can be shown); `CHECKOUT_PAYMENT_METHODS` lists what the customer may choose. `GET /checkout/options` and
+  `POST /orders` use only the latter, so `online_card` is still rejected with 400 until stage 8c.
+- **`OrderTransitions`** (`src/payments/order-transitions.service.ts`) applies the rules of
+  `src/payments/payment-states.ts`:
+  - every method runs inside the caller's short transaction (`transaction()`: `READ COMMITTED`, lock and statement
+    timeouts) and first locks the order row (`SELECT … FOR UPDATE`). This is the only lock per order, so all
+    transitions of an order are serialized and cannot deadlock;
+  - the order's `paymentStatus` is never set directly: it is derived from the attempts after every change, by money
+    (charged, then held, then open, then refunded, cancelled, failed), and reflects the money even on a cancelled order;
+  - a rejected transition is a normal result, not an exception: the `REJECTED` event is written in the same
+    transaction and kept when the caller commits. Only database errors roll back, and then the change and its events
+    go together;
+  - bank operations: `startOperation` (returns the existing operation on a repeat), `completeOperation` (an `UNKNOWN`
+    outcome becomes `SUCCEEDED` only with status API evidence for the same transaction and the operation's target
+    state), `recordStatusCheck`.
+- **`paymentFinalizedAt`** is set when the payment becomes final (a final status, no open attempt, no unfinished or
+  `UNKNOWN` operation), restarts when the final status changes (a refund after a charge: 90 days from the refund), and
+  is `NULL` while an operation runs. A CHECK constraint forbids it for `UNPAID`, `PENDING` and `AUTHORIZED`.
+- **`invoiceId`** comes from `nextInvoiceId()`; the environment digit is configured in stage 8b.
 
 ### Payment provider: Halyk ePay
 
@@ -997,7 +1046,7 @@ other name or a non-local host for the browser tests.
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview and Production verified, see "Frontend: checkout options") |
 | 6b | Frontend: order submission, retries, order result page | done (Preview and Production verified, see "Frontend: order submission and result page") |
 | 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; the merge and the rollout (runbook) | done (released 2026-12-01, see "Production rollout, stage 7") |
-| 8 | Test online payment through Halyk ePay (provider chosen after the sandbox spike of 2026-12-03, see "Requirements for the payment stage"). Sub-stages: 8a schema, `OrderEvent`, transition module; 8b provider client, starting a payment, `postLink`, bank operations; 8c frontend; 8d reconciliation and expiry; 8e rollout | next |
+| 8 | Test online payment through Halyk ePay (provider chosen after the sandbox spike of 2026-12-03, see "Requirements for the payment stage"). Sub-stages: 8a schema, `OrderEvent`, transition module; 8b provider client, starting a payment, `postLink`, bank operations; 8c frontend; 8d reconciliation and expiry; 8e rollout | in progress: 8a implemented (see "Implementation: stage 8a"), migrations not applied to Neon |
 | 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
 | 10 | Admin panel: products, orders and statuses, users, role-based access | — |
 | 11 | Final testing and polish | — |
