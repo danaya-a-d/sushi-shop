@@ -29,7 +29,8 @@ just to showcase technologies.
 Not implemented yet, but the current architecture must stay compatible with them. Approved order of the stages
 (details in `docs/orders-architecture.md`, "Stages"):
 
-1. Stage 8: test online payment with server-side payment confirmation (provider sandbox, webhooks); order status and
+1. Stage 8: test online payment through the Halyk ePay sandbox with server-side payment confirmation (the bank's
+   status API is the source of truth, `postLink` is only a signal); order status and
    payment status are managed separately. Status changes go through one transition module and are recorded as
    `OrderEvent` (see "Requirements for the payment stage").
 2. Stage 9: customer registration and sign-in while guest checkout keeps working; a customer account with profile and

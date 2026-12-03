@@ -609,35 +609,207 @@ printed or written to `.env`.
 
 ### Requirements for the payment stage (stage 8)
 
-The provider and the exact payment flow are chosen before stage 8 starts (a sandbox with KZT support, a hosted payment
-page and signed webhooks). Whatever the provider, stage 8 follows these rules so that accounts (stage 9) and the admin
-panel (stage 10) build on it without rework:
+Stage 8 adds a test online payment through **Halyk ePay** (see "Payment provider: Halyk ePay" below for the findings
+behind these decisions). The rules hold for any provider, so that accounts (stage 9) and the admin panel (stage 10)
+build on them without rework:
 
 1. **One place for status transitions.** A server module defines the allowed transitions of `status` and
-   `paymentStatus` and applies them inside a transaction with a row lock on the order. Webhooks, the reconciliation
-   job and later the admin panel change statuses only through it; no handler writes a status directly. An impossible
-   transition (for example `CANCELLED` → `PAID`) is rejected and recorded, not applied.
+   `paymentStatus` and applies them inside a transaction with a row lock on the order. Notifications, the
+   reconciliation job and later the admin panel change statuses only through it; no handler writes a status directly.
+   Transitions only move forward: a provider answer that would move a payment back (for example `REJECT` after
+   `AUTH`, see "Status lookup shows the last transaction") or an impossible transition (`CANCELLED` → `PAID`) is
+   rejected and recorded, not applied.
 2. **`OrderEvent` history from the start.** Every transition writes an event: order, type, old and new value, source
-   (`system`, `webhook`, later `admin` with the user), time. The admin panel shows this history, so it has to exist
-   before the first payment status changes.
-3. **Webhooks.**
-   - The signature is verified on the raw request body (a separate body parser setting for this route only); the
-     route is exempt from the `Origin` check, which is meant for browsers.
-   - Idempotent: the provider event id is stored with a unique constraint, so a repeated delivery changes nothing and
-     still gets 2xx.
-   - Events can arrive late or out of order: the handler applies only transitions allowed from the current state.
-   - Refund events from the provider are handled (`REFUNDED`); starting a refund from the admin panel is stage 10.
+   (`SYSTEM`, `CUSTOMER`, `NOTIFICATION`, `RECONCILIATION`, later `ADMIN` with the user), time. Rejected transitions are
+   recorded too. The admin panel shows this history, so it has to exist before the first payment status changes.
+3. **The bank's status API is the only source of truth.** The customer's return to the shop (`backLink`,
+   `failureBackLink`, URL parameters) proves nothing and changes nothing. The provider notification (`postLink`) is
+   only a signal to check the status. A status answer is accepted only when it belongs to us (see "Reconciliation").
 4. **Starting a payment** is idempotent like `POST /orders` (a key per attempt; a repeated request returns the same
-   payment session), and only the order owner (`ownedBy`) can start it. Amount and currency come from the order in
-   the database, never from the client.
-5. **Reconciliation and expiry of unpaid orders.** A scheduled job, not the browser, closes the gaps:
-   - payments still `PENDING` after a set time are checked against the provider API (a lost webhook);
-   - online orders that stay unpaid past a deadline are cancelled through the same transition module.
+   attempt), and only the order owner (`ownedBy`) can start it. Amount and currency come from the order in the
+   database, never from the client.
+5. **Bank operations (charge, cancel, refund) are never sent twice** (see "Bank operations").
+6. **Reconciliation and expiry of unpaid orders.** A scheduled job, not the browser, closes the gaps: pending
+   attempts and operations with an unknown outcome are checked against the status API, expired attempts and orders
+   past the payment deadline are closed. The job is idempotent and safe to run concurrently with notifications (the
+   row lock decides). It never deletes orders.
+7. **Preview.** Preview deployments are behind Deployment Protection, so provider notifications need an agreed way
+   through (for example Protection Bypass for Automation). This is a Vercel settings change and is decided with the
+   owner.
 
-   The job is idempotent and safe to run concurrently with webhooks (the row lock decides). It never deletes orders.
-6. **Preview.** Preview deployments are behind Deployment Protection, so provider webhooks need an agreed way through
-   (for example Protection Bypass for Automation). This is a Vercel settings change and is decided with the owner;
-   locally, events are forwarded by the provider's CLI.
+### Decisions required before implementation
+
+These questions stay open on purpose. Each one is decided with the owner **before** the sub-stage that depends on it
+starts; the sub-stage does not begin with an assumption in its place.
+
+| Question | Needed before | What has to be decided |
+| --- | --- | --- |
+| Scheduler for reconciliation and expiry | 8d | Vercel Schedules or Cron on the Hobby plan (available frequency), the protected internal endpoint and its secret; until then reconciliation runs only on `postLink` and `GET /orders/:id`. A Vercel settings change |
+| Provider notifications on Preview | 8b (Preview checks of `postLink`) | How `postLink` reaches a Preview deployment behind Deployment Protection (for example Protection Bypass for Automation) and whether the WAF rule leaves the notification path alone. A Vercel settings change |
+| Retention of online orders | 8a (schema of `Payment` and `PaymentOperation`) | **Decided 2026-12-03**, see "Personal data and demo orders", "Online orders (stage 8)" |
+
+### Payment status model
+
+`PaymentStatus` gets the values the flow needs; `AUTHORIZED` and `PAID` are separate:
+
+| `paymentStatus` | Meaning |
+| --- | --- |
+| `UNPAID` | No online payment yet (also every order paid on delivery) |
+| `PENDING` | A payment attempt is open: the customer is on the bank's page or the result is not known yet |
+| `AUTHORIZED` | The bank holds the money (`AUTH`), nothing is charged yet |
+| `PAID` | The money is charged (`CHARGE`). Only this status means paid |
+| `FAILED` | The last attempt was declined or expired; a new attempt is allowed until the payment deadline |
+| `CANCELLED` | An authorization was cancelled: the money was held and released, never charged |
+| `REFUNDED` | A charged payment was fully refunded |
+
+- **Two-step terminal** (the shared test terminal is configured this way): `AUTH` → the server charges automatically
+  right away → `CHARGE` → `PAID`. `AUTHORIZED` lasts about 1–2 s, longer only while a charge has an unknown outcome.
+- **One-step terminal**: the bank answers `CHARGE` directly, which maps to `PAID` without `AUTHORIZED`.
+- The mode is a provider setting; the mapping of bank statuses is the same for both modes:
+
+  | Bank `statusName` | `paymentStatus` |
+  | --- | --- |
+  | `AUTH` | `AUTHORIZED` (then the automatic charge) |
+  | `CHARGE` | `PAID` |
+  | `REJECT` with a final `reasonCode` | `FAILED` |
+  | `CANCEL` | `CANCELLED` |
+  | `REFUND` | `REFUNDED` |
+  | `resultCode` 102 after the token expired | the attempt is `EXPIRED`, `paymentStatus` → `FAILED` |
+  | non-final codes (−31, 454, 690, 2656, 1609), unknown `statusName` | no change, checked again later |
+
+- **What the customer sees** on the order page: `PENDING` and `AUTHORIZED` both read «Оплата подтверждается»; the page
+  polls `GET /orders/:id`. `PAID` reads as paid, `FAILED` offers a new attempt while the deadline allows it.
+
+### Payment attempts, deadlines and late payments
+
+- **One `Payment` row per attempt**, with its own `invoiceId`. At most one open attempt per order (partial unique
+  index). A new attempt is allowed only after the previous one is final (`FAILED` or `EXPIRED`) and before the order's
+  payment deadline.
+- **Payment token: 20 minutes.** An attempt the customer abandoned leaves no trace at the bank (cancelling on the
+  bank's page does not register anything and calls neither `backLink` nor `failureBackLink`). It is closed as
+  `EXPIRED` when the status API still answers 102 after the token expired (with a margin: 21–25 minutes). After expiry
+  the bank page shows «время оплаты истекло» and creates no transaction (checked).
+- **Payment deadline of the order: 30 minutes.** An online order without `PAID` by then is cancelled through the
+  transition module (`CANCELLED`); an open attempt is closed after its token expired.
+- **Late payment** (the bank confirms money for an order that is already `CANCELLED`): the order is not restored.
+  - `AUTH`: no charge; the authorization is cancelled automatically (checked: the full amount is released).
+  - `CHARGE` (one-step terminal): an automatic full refund.
+  - Both are recorded as `OrderEvent` with the rejected transition.
+- **Refunds in stage 8**: only the automatic refund of a late charge. Manual refunds, including partial ones, are
+  started from the admin panel in stage 10 through the same operations journal.
+
+### Bank operations: charge, cancel, refund
+
+Every operation goes through a `PaymentOperation` journal: payment, type (`CHARGE`, `CANCEL`, `REFUND`), status
+(`REQUESTED`, `SUCCEEDED`, `FAILED`, `UNKNOWN`), bank code, attempts, times.
+
+- The operation is recorded as `REQUESTED` in a database transaction **before** the request to the bank. A repeated
+  call returns the existing operation and sends nothing. Partial unique indexes allow at most one unfinished operation
+  of a type per payment and at most one successful charge and one successful refund.
+- The bank is not relied on to deduplicate: a repeated charge or cancel answered `success` again, a repeated refund
+  answered code 1609 (see "Sandbox checks").
+- **Timeout, network error, 5xx, code 1609 or a non-final code**: the operation becomes `UNKNOWN` and is **not resent**.
+  The outcome is decided by the status API only: the target `statusName` (`CHARGE`, `CANCEL`, `REFUND`) → `SUCCEEDED`
+  and the transition is applied; the previous status after several checks → `FAILED`, and only then a new request is
+  allowed.
+- **An unknown outcome is never assumed to be a success.** `UNKNOWN` becomes `SUCCEEDED` only when the status answer
+  can be matched reliably to this very operation: it passes every reconciliation check, it is for the transaction `id`
+  the operation was sent for, its `statusName` is the operation's target, its amounts are consistent (`orgAmount`, and
+  `payoutAmount` for cancel and refund), and no other unfinished operation of this payment could have produced it. If
+  any of this cannot be established, the operation stays `UNKNOWN`, nothing is resent and no status is changed; it is
+  recorded as an `OrderEvent` and left for the owner (later the admin panel) to resolve.
+- Operations use the bank's transaction `id`, stored at the first confirmed `AUTH` or `CHARGE` of the attempt.
+
+### Reconciliation with the bank
+
+A status answer is accepted only when `resultCode` is 100 or 101 (a 102 answer also carries our `terminalID`) and all
+of these match the attempt: `invoiceID`, transaction `id` once known, `terminalID`, `currency = KZT`, the amount and the
+attempt id in `data`.
+
+- **Amount**: compared by `orgAmount`, because `amount` becomes 0 after a refund; for `CANCEL` and `REFUND` the
+  `payoutAmount` must equal it too. Conversion: `Math.round(Number(orgAmount) * 100) === amountMinorUnits`.
+- **Status lookup shows the last transaction** of an invoice, not the successful one. A second payment on a paid
+  invoice is declined with `3240 Duplicate transaction` and then hides the successful `AUTH` from the status API.
+  Therefore an `invoiceId` is never reused, the transaction `id` is stored at the first confirmation, and a later
+  `REJECT` never lowers a payment status.
+- **When it runs**: on `postLink`; on `GET /orders/:id` for an order in `PENDING` or `AUTHORIZED` (rate-limited); and
+  in the scheduled job for attempts past the token lifetime, operations in `UNKNOWN` and orders past the deadline.
+  The scheduler is decided before stage 8d (see "Decisions required before implementation").
+
+### Payment provider: Halyk ePay
+
+Chosen after a spike on 2026-12-03 against the official documentation and the public sandbox (published test
+credentials, test cards entered by the owner on the bank's page; no project code, database or infrastructure was
+involved).
+
+**Payment flow: the payment page through `halyk.pay()`.**
+- The server requests a payment token per attempt (`scope=payment`, with `invoiceID`, amount, currency, terminal,
+  `postLink`, `failurePostLink` and a random `secret_hash`); the browser receives the payment object and calls
+  `halyk.pay()`, which redirects to the bank's page. Card data, 3-D Secure and Apple Pay stay on the bank's side.
+- The bank's script is loaded only on the payment step, its URL comes from configuration (CSP allows that host).
+- The payment object, including the payment token and `postLink`, travels in the URL of the bank's page. This is
+  accepted: the token lives 20 minutes and only pays this invoice.
+- Not chosen: the widget (an iframe whose result arrives by `postMessage` and proves nothing; no Apple Pay) and payment
+  links (they require the customer's email and phone and send messages there; a separate terminal; lifetime in days).
+  Payment links may fit "send a link from the admin panel" later.
+
+**Endpoints** (taken from configuration; the documentation and reality differ):
+- Token: `https://test-epay-oauth.epayment.kz/oauth2/token` (both token URLs given in the documentation are dead:
+  404 and 405). Production: `https://epay-oauth.homebank.kz/oauth2/token`.
+- Status: `https://test-epay-api.epayment.kz/check-status/payment/transaction/:invoiceID`; operations:
+  `.../operation/:id/charge|cancel|refund` on the same host (`testepay.homebank.kz` from the documentation does not
+  answer). Production: `https://epay-api.homebank.kz`.
+- Payment script: `https://test-epay.epayment.kz/payform/payment-api.js`, production
+  `https://epay.homebank.kz/payform/payment-api.js`.
+- The sandbox occasionally does not answer (one connection timeout during the spike): timeouts and the "unknown
+  outcome" handling above are required, not optional.
+
+**`invoiceId`**: digits only, 6–15, unique, and the last 6 digits must stay unique. Neither the order UUID nor the
+order number fits. Each attempt gets `sequence * 10 + environment digit` padded to 15 digits (Production 1, Preview 2,
+local 3): the shared test terminal is used by Production, Preview and every other developer. The attempt id is also
+sent in `data` and checked on every status answer.
+
+**Amounts**: tenge with up to two decimals. Sent as a string built from integers, never from a float:
+`` `${Math.floor(m / 100)}.${String(m % 100).padStart(2, '0')}` `` (`740050` → `"7400.50"`, accepted and returned as
+`7400.5`). The amount is validated on our side before the token request: the token endpoint accepts even 0.
+
+**`postLink`**: method, format, retries and signature are not documented and could not be observed locally (the bank
+cannot reach `localhost`); they are checked on Preview. Handling: the route is
+`POST /api/payments/halyk/notify/:paymentId`, exempt from the `Origin` check; `secret_hash` (random per attempt,
+stored as a hash) is compared in constant time; the body is never logged (it carries the customer's name, email,
+phone, IP and card mask); the status is then read from the status API. Retries are not guaranteed, so reconciliation
+does not depend on it. Every received notification is
+recorded in `PaymentWebhookEvent` (payment, time, whether `secret_hash` matched, the processing result, a hash of the
+body; never the body itself), so repeated and late deliveries stay visible.
+
+**Personal data from the bank** (name, email, phone, IP, card mask in `postLink` and status answers) is neither stored
+nor logged; only the transaction id, statuses, codes and amounts are kept.
+
+### Sandbox checks (2026-12-03)
+
+Shared test terminal, published test credentials and cards. Before every operation the transaction was checked to be
+ours (`invoiceID`, transaction `id`, terminal, `KZT`, amount, attempt id in `data`, expected `statusName`).
+
+| Scenario | Result | `statusName` | Code | Amounts |
+| --- | --- | --- | --- | --- |
+| Successful payment | 100 | `AUTH` (two-step terminal) | 0 | sent `7400.00`, returned `7400` |
+| Locked test card | 101 | `REJECT` | 471 | `7400` |
+| Leaving the bank page (its "back" button or the browser's) | 102 | — | — | no transaction, no `backLink`/`failureBackLink` |
+| Fractional amount | 100 | `AUTH` | 0 | sent `7400.50`, returned `7400.5` |
+| Same `invoiceID` after a decline | 100 | `AUTH`, a new transaction | 0 | the status API now shows it instead of the `REJECT` |
+| Same `invoiceID` after a success | 101 | `REJECT` | 3240 "Duplicate transaction" | hides the earlier `AUTH` |
+| Paying with an expired token (after 20 min) | 102 | — | — | «время оплаты истекло», `failureBackLink` |
+| `AUTH` → charge | HTTP 200 `code 0` | `CHARGE` | 0 | `orgAmount 7400.5` |
+| Repeated charge | HTTP 200 `code 0` | `CHARGE`, unchanged | — | — |
+| `AUTH` → cancel | HTTP 200 `code 0` | `CANCEL` | 0 | `payoutAmount 7400` |
+| Repeated cancel | HTTP 200 `code 0` | `CANCEL`, unchanged | — | — |
+| Charge after cancel | HTTP 400 | `CANCEL` | 1295 "status is not AUTH or CHARGE" | — |
+| `CHARGE` → full refund | HTTP 200 `code 0` | `REFUND` | 0 | `amount 0`, `orgAmount 7400.5`, `payoutAmount 7400.5` |
+| Repeated refund, charge after refund | HTTP 400 | `REFUND` | 1609 "transaction is locked, being processed" | ambiguous, treated as unknown |
+
+- Bank operations answered in 0.5–1.7 s; an `AUTH` stayed `AUTH` for at least 45 minutes without our action.
+- Not checked: a one-step terminal (the test terminal is two-step), real timeouts, partial refunds, the `postLink`
+  format (on Preview, stage 8b).
 
 ## Personal data and demo orders
 
@@ -660,11 +832,24 @@ personal data, so:
     have no orders left. Sessions still in use are kept.
   - **Only orders without money involved**: payment on delivery (`CASH`, `CARD_ON_DELIVERY`, listed explicitly) and
     payment status `UNPAID`. Orders with an online payment method (stage 8) or any other payment status (`PENDING`,
-    `PAID`, `FAILED`, `REFUNDED`) are never deleted by it, and their expired guest session is kept too. Retention
-    of paid orders (accounting) is decided at stage 8 together with the payment records.
+    `AUTHORIZED`, `PAID`, `FAILED`, `CANCELLED`, `REFUNDED`) are never deleted by it, and their expired guest session
+    is kept too. This command stays as it is in stage 8.
   - The command prints the database host and name and the counts only: no personal data, no connection string.
   - For Neon it is run by the owner with the direct connection string set only for the command, like migrations
     (see "Migration rollout runbook", step 3).
+- **Online orders (stage 8), decided 2026-12-03.** A policy for the sandbox/demo; it is reviewed before real payments.
+  - An online order whose payment is **final** is kept for **at least 90 days after the payment became final**. Final
+    means: the order's payment status is `PAID`, `FAILED`, `CANCELLED` or `REFUNDED`, and the order has no open
+    attempt, no active authorization (`AUTHORIZED`), no unfinished bank operation and no operation in `UNKNOWN`. The
+    time the payment became final is stored on the order, so the 90 days are counted from it, not from `createdAt`.
+  - An order with an active authorization, an unfinished bank operation or an operation in `UNKNOWN` is **never
+    deleted** until its state is reliably resolved through the bank's status API (or by the owner).
+  - After the 90 days a **separate manual cleanup** may delete such orders together with their related records. There
+    is no automatic or scheduled cleanup of online orders.
+  - `Payment`, `PaymentOperation`, `PaymentWebhookEvent` and `OrderEvent` are never deleted on their own, only
+    together with their order in that cleanup.
+  - The payment deadline (30 minutes) cancels an unpaid online order through the transition module; it **never
+    deletes** the order.
 - **Personal data never reaches logs or caches**: the API does not log request bodies, and the order page loads the
   order in the browser (see "Frontend: order submission and result page").
 
@@ -812,7 +997,7 @@ other name or a non-local host for the browser tests.
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview and Production verified, see "Frontend: checkout options") |
 | 6b | Frontend: order submission, retries, order result page | done (Preview and Production verified, see "Frontend: order submission and result page") |
 | 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; the merge and the rollout (runbook) | done (released 2026-12-01, see "Production rollout, stage 7") |
-| 8 | Test online payment: provider sandbox, webhooks, payment statuses, reconciliation (see "Requirements for the payment stage") | next |
+| 8 | Test online payment through Halyk ePay (provider chosen after the sandbox spike of 2026-12-03, see "Requirements for the payment stage"). Sub-stages: 8a schema, `OrderEvent`, transition module; 8b provider client, starting a payment, `postLink`, bank operations; 8c frontend; 8d reconciliation and expiry; 8e rollout | next |
 | 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
 | 10 | Admin panel: products, orders and statuses, users, role-based access | — |
 | 11 | Final testing and polish | — |
