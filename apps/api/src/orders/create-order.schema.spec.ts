@@ -158,6 +158,11 @@ describe('createOrderSchema', () => {
       expect(errorPaths({ ...pickupBody(), paymentMethod: 'CASH' })).toEqual(['paymentMethod']);
     });
 
+    it('онлайн-оплата есть в схеме БД, но покупателю ещё не доступна: код online_card отклоняется', () => {
+      expect(errorPaths({ ...pickupBody(), paymentMethod: 'online_card' })).toEqual(['paymentMethod']);
+      expect(errorPaths({ ...pickupBody(), paymentMethod: 'ONLINE_CARD' })).toEqual(['paymentMethod']);
+    });
+
     it('длина сверх колонки БД', () => {
       const body = courierBody();
       body.customer.name = 'Я'.repeat(101);

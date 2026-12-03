@@ -29,18 +29,33 @@ export const DELIVERY_METHOD_CODES = {
 
 export type DeliveryMethodCode = (typeof DELIVERY_METHOD_CODES)[DeliveryMethod];
 
-/** Представление способов оплаты в API. */
+/** Представление в API всех способов оплаты, которые может хранить заказ. */
 export const PAYMENT_METHOD_CODES = {
   CASH: 'cash',
   CARD_ON_DELIVERY: 'card_on_delivery',
+  ONLINE_CARD: 'online_card',
 } as const satisfies Record<PaymentMethod, string>;
 
 export type PaymentMethodCode = (typeof PAYMENT_METHOD_CODES)[PaymentMethod];
 
+/**
+ * Способы оплаты, доступные покупателю: только их отдаёт GET /checkout/options и принимает POST /orders.
+ * Не все значения enum: ONLINE_CARD хранится в схеме с этапа 8a, но покупателю предлагается только
+ * после реализации оплаты (этап 8c). Порядок — порядок вариантов в ответе.
+ */
+export const CHECKOUT_PAYMENT_METHODS = [
+  PaymentMethod.CASH,
+  PaymentMethod.CARD_ON_DELIVERY,
+] as const satisfies readonly PaymentMethod[];
+
+export type CheckoutPaymentMethod = (typeof CHECKOUT_PAYMENT_METHODS)[number];
+
+export type CheckoutPaymentMethodCode = (typeof PAYMENT_METHOD_CODES)[CheckoutPaymentMethod];
+
 export type CheckoutOptionsResponse = {
   currency: string;
   deliveryMethods: { code: DeliveryMethodCode; feeMinorUnits: number }[];
-  paymentMethods: { code: PaymentMethodCode }[];
+  paymentMethods: { code: CheckoutPaymentMethodCode }[];
   maxOrderTotalMinorUnits: number;
 };
 
@@ -48,7 +63,7 @@ export function getDeliveryFeeMinorUnits(method: DeliveryMethod): number {
   return DELIVERY_FEES_MINOR_UNITS[method];
 }
 
-/** Порядок вариантов — порядок значений enum в schema.prisma. */
+/** Доставка — в порядке значений enum в schema.prisma, оплата — в порядке CHECKOUT_PAYMENT_METHODS. */
 export function getCheckoutOptions(): CheckoutOptionsResponse {
   return {
     currency: CHECKOUT_CURRENCY,
@@ -56,7 +71,7 @@ export function getCheckoutOptions(): CheckoutOptionsResponse {
       code: DELIVERY_METHOD_CODES[method],
       feeMinorUnits: getDeliveryFeeMinorUnits(method),
     })),
-    paymentMethods: Object.values(PaymentMethod).map((method) => ({
+    paymentMethods: CHECKOUT_PAYMENT_METHODS.map((method) => ({
       code: PAYMENT_METHOD_CODES[method],
     })),
     maxOrderTotalMinorUnits: MAX_ORDER_TOTAL_MINOR_UNITS,

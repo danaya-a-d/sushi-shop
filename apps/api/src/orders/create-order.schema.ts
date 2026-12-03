@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { MAX_PRODUCT_IDS, PRODUCT_ID_PATTERN } from '../catalog/parse-product-ids.js';
 import {
+  CHECKOUT_PAYMENT_METHODS,
+  type CheckoutPaymentMethod,
+  type CheckoutPaymentMethodCode,
   DELIVERY_METHOD_CODES,
   PAYMENT_METHOD_CODES,
-  type PaymentMethodCode,
 } from '../checkout/checkout-options.js';
-import type { PaymentMethod } from '../generated/prisma/enums.js';
 import { parseUuid } from './order-access.js';
 
 /**
@@ -99,14 +100,16 @@ const deliverySchema = z.discriminatedUnion('method', [
   z.strictObject({ method: z.literal(DELIVERY_METHOD_CODES.COURIER), address: addressSchema }),
 ]);
 
-const PAYMENT_CODES = Object.values(PAYMENT_METHOD_CODES) as [
-  PaymentMethodCode,
-  ...PaymentMethodCode[],
+// Принимаются только способы, доступные покупателю (не все значения enum PaymentMethod):
+// ONLINE_CARD до этапа 8c отклоняется как неизвестный код (400)
+const PAYMENT_CODES = CHECKOUT_PAYMENT_METHODS.map((method) => PAYMENT_METHOD_CODES[method]) as [
+  CheckoutPaymentMethodCode,
+  ...CheckoutPaymentMethodCode[],
 ];
 
 const PAYMENT_METHOD_BY_CODE = Object.fromEntries(
-  Object.entries(PAYMENT_METHOD_CODES).map(([method, code]) => [code, method]),
-) as Record<PaymentMethodCode, PaymentMethod>;
+  CHECKOUT_PAYMENT_METHODS.map((method) => [PAYMENT_METHOD_CODES[method], method]),
+) as Record<CheckoutPaymentMethodCode, CheckoutPaymentMethod>;
 
 const itemsSchema = z
   .array(
@@ -145,7 +148,7 @@ export type CreateOrderAddress = {
 export type CreateOrderInput = {
   customer: { name: string; phone: string };
   delivery: { method: 'PICKUP' } | { method: 'COURIER'; address: CreateOrderAddress };
-  paymentMethod: PaymentMethod;
+  paymentMethod: CheckoutPaymentMethod;
   comment: string | null;
   items: { productId: string; quantity: number }[];
   /** Сумма, которую показал клиент: при расхождении с расчётом сервера — 409 CART_CHANGED */

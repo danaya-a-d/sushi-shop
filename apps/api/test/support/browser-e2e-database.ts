@@ -16,7 +16,7 @@ if (command === 'prepare') {
 } else if (command === 'clean') {
   const prisma = createPrismaClient(getTestDatabaseUrl());
   try {
-    await prisma.$executeRawUnsafe('TRUNCATE "OrderItem", "Order", "GuestSession" RESTART IDENTITY CASCADE');
+    await prisma.$executeRawUnsafe('TRUNCATE "OrderEvent", "PaymentWebhookEvent", "PaymentOperation", "Payment", "OrderItem", "Order", "GuestSession" RESTART IDENTITY CASCADE');
   } finally {
     await prisma.$disconnect();
   }

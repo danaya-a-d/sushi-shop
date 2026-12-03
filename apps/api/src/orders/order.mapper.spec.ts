@@ -24,6 +24,8 @@ const order = (overrides: Partial<OrderWithItems> = {}): OrderWithItems => ({
   subtotalMinorUnits: 900_000,
   deliveryFeeMinorUnits: 70_000,
   totalMinorUnits: 970_000,
+  paymentDueAt: null,
+  paymentFinalizedAt: null,
   createdAt,
   updatedAt: createdAt,
   items: [
