@@ -17,9 +17,13 @@ enum DeliveryMethod {
   COURIER
 }
 
+/// Все способы оплаты, которые может хранить заказ. Доступные покупателю перечислены отдельно
+/// (CHECKOUT_PAYMENT_METHODS в src/checkout/checkout-options.ts): ONLINE_CARD до этапа 8c не предлагается.
 enum PaymentMethod {
   CASH
   CARD_ON_DELIVERY
+  /// Онлайн-оплата картой через платёжную страницу банка (этап 8)
+  ONLINE_CARD
 }
 
 enum OrderStatus {
@@ -31,14 +35,90 @@ enum OrderStatus {
   CANCELLED
 }
 
+/// Состояние денег по заказу. Для онлайн-оплаты выводится из попыток (Payment) модулем переходов
+/// (src/payments) и отражает факт денег даже у отменённого заказа.
 enum PaymentStatus {
   /// Оплата ещё не наступила (например, оплата при получении)
   UNPAID
-  /// Ожидается подтверждение онлайн-платежа
+  /// Открыта попытка онлайн-оплаты, результат ещё не известен
   PENDING
+  /// Банк заблокировал деньги (AUTH), списания ещё нет
+  AUTHORIZED
+  /// Деньги списаны (CHARGE). Только этот статус означает «оплачено»
   PAID
+  /// Попытка отклонена или истекла; новая попытка возможна до срока оплаты
   FAILED
+  /// Авторизация отменена: деньги были заблокированы и освобождены, списания не было
+  CANCELLED
+  /// Списанные деньги полностью возвращены
   REFUNDED
+}
+
+enum PaymentProvider {
+  HALYK
+}
+
+/// Состояние одной попытки оплаты по данным банка.
+enum PaymentAttemptStatus {
+  /// Токен выдан, банк ещё не сообщил результат
+  PENDING
+  AUTHORIZED
+  CHARGED
+  /// Банк отклонил оплату (REJECT); пока токен действует, покупатель может оплатить другой картой
+  DECLINED
+  /// Токен истёк, транзакции у банка нет
+  EXPIRED
+  /// Авторизация отменена (CANCEL)
+  CANCELLED
+  /// Полный возврат (REFUND)
+  REFUNDED
+}
+
+enum PaymentOperationType {
+  CHARGE
+  CANCEL
+  REFUND
+}
+
+enum PaymentOperationStatus {
+  /// Записана до запроса в банк
+  REQUESTED
+  SUCCEEDED
+  FAILED
+  /// Исход не известен (тайм-аут, сетевая ошибка, неоднозначный ответ): не отправляется повторно,
+  /// решается только сверкой с API статуса банка
+  UNKNOWN
+}
+
+enum PaymentWebhookResult {
+  /// secret_hash совпал, статус сверен с API банка
+  PROCESSED
+  /// secret_hash не совпал: уведомление проигнорировано
+  REJECTED
+  /// Не удалось обработать (например, банк недоступен); статус сверит фоновая задача
+  FAILED
+}
+
+/// О чём запись OrderEvent: смена статуса заказа, оплаты заказа, попытки или банковской операции.
+enum OrderEventSubject {
+  ORDER
+  ORDER_PAYMENT
+  PAYMENT_ATTEMPT
+  PAYMENT_OPERATION
+}
+
+enum OrderEventOutcome {
+  APPLIED
+  /// Переход запрещён правилами: ничего не изменено, запись сохраняется для разбора
+  REJECTED
+}
+
+enum OrderEventSource {
+  SYSTEM
+  CUSTOMER
+  NOTIFICATION
+  RECONCILIATION
+  ADMIN
 }
 
 model Category {
@@ -133,14 +213,25 @@ model Order {
   subtotalMinorUnits    Int
   deliveryFeeMinorUnits Int
   totalMinorUnits       Int
+  /// Срок оплаты онлайн-заказа (создание + 30 минут); у оплаты при получении — NULL
+  paymentDueAt          DateTime?
+  /// Когда оплата стала окончательной (нет открытых попыток и незавершённых операций).
+  /// От неё считается срок хранения онлайн-заказа; NULL, пока состояние не окончательно
+  paymentFinalizedAt    DateTime?
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
   items                 OrderItem[]
+  payments              Payment[]
+  events                OrderEvent[]
 
   @@index([createdAt])
   @@index([status])
   /// Лимит заказов гостевой сессии за последние минуты
   @@index([guestSessionId, createdAt])
+  /// Задача закрытия неоплаченных онлайн-заказов по сроку
+  @@index([paymentDueAt])
+  /// Будущая ручная очистка онлайн-заказов по сроку хранения
+  @@index([paymentFinalizedAt])
 }
 
 /// Позиция заказа со снимком данных товара на момент покупки.
@@ -159,4 +250,119 @@ model OrderItem {
 
   @@unique([orderId, productId])
   @@index([productId])
+}
+
+/// Попытка онлайн-оплаты: один счёт (invoiceId) у банка. invoiceId никогда не используется повторно.
+/// Записи удаляются только вместе с заказом (ручная очистка по сроку хранения).
+///
+/// CHECK: invoiceId — 15 цифр; amountMinorUnits > 0; currency из трёх заглавных букв;
+/// secretHashDigest — 64 hex-символа; tokenExpiresAt > createdAt.
+/// Частичный уникальный индекс: не больше одной попытки в PENDING на заказ (подтверждённые деньги
+/// записываются всегда, даже при двойной оплате).
+model Payment {
+  id                    String                @id @default(uuid(7)) @db.Uuid
+  orderId               String                @db.Uuid
+  order                 Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  provider              PaymentProvider
+  status                PaymentAttemptStatus  @default(PENDING)
+  /// Номер счёта у банка: последовательность × 10 + цифра окружения, 15 цифр
+  invoiceId             String                @unique @db.Char(15)
+  /// Сумма из заказа на момент попытки; клиент её не передаёт
+  amountMinorUnits      Int
+  currency              String                @db.VarChar(3)
+  /// Idempotency-Key запроса начала оплаты: повтор возвращает эту же попытку
+  idempotencyKey        String                @unique @db.Uuid
+  /// SHA-256 случайного secret_hash, который банк возвращает в postLink; сам секрет не хранится
+  secretHashDigest      String                @db.Char(64)
+  /// id транзакции банка: сохраняется при первом подтверждённом AUTH или CHARGE
+  providerTransactionId String?               @unique @db.VarChar(64)
+  /// Срок действия платёжного токена банка
+  tokenExpiresAt        DateTime
+  /// Когда попытка пришла в окончательное состояние
+  finalizedAt           DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+  operations            PaymentOperation[]
+  webhookEvents         PaymentWebhookEvent[]
+  events                OrderEvent[]
+
+  @@index([orderId, createdAt])
+  /// Сверка попыток с истёкшим токеном
+  @@index([status, tokenExpiresAt])
+}
+
+/// Банковская операция над попыткой (charge, cancel, refund). Записывается как REQUESTED в транзакции
+/// БД до запроса в банк; сам запрос выполняется вне транзакции и без блокировок строк.
+///
+/// CHECK: amountMinorUnits > 0; statusChecks >= 0; completedAt заполнен ровно у SUCCEEDED и FAILED.
+/// Частичные уникальные индексы: не больше одной незавершённой операции (REQUESTED, UNKNOWN) любого типа
+/// на попытку; не больше одной успешной операции каждого типа (на этапе 8 возвраты только полные).
+model PaymentOperation {
+  id               String                 @id @default(uuid(7)) @db.Uuid
+  paymentId        String                 @db.Uuid
+  payment          Payment                @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  type             PaymentOperationType
+  status           PaymentOperationStatus @default(REQUESTED)
+  amountMinorUnits Int
+  /// Код ответа банка (например, 0, 1295, 1609); тексты ответов не хранятся
+  bankCode         String?                @db.VarChar(16)
+  /// Сколько раз исход сверялся с API статуса банка. Запрос операции в банк отправляется один раз:
+  /// после FAILED создаётся новая операция
+  statusChecks     Int                    @default(0)
+  requestedAt      DateTime               @default(now())
+  lastCheckedAt    DateTime?
+  completedAt      DateTime?
+  updatedAt        DateTime               @updatedAt
+  events           OrderEvent[]
+
+  @@index([paymentId, requestedAt])
+  /// Сверка операций с неизвестным исходом
+  @@index([status])
+}
+
+/// Полученное уведомление банка (postLink). Тело не хранится: в нём персональные данные покупателя.
+/// CHECK: bodySha256 — 64 hex-символа.
+model PaymentWebhookEvent {
+  id            String               @id @default(uuid(7)) @db.Uuid
+  paymentId     String               @db.Uuid
+  payment       Payment              @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  receivedAt    DateTime             @default(now())
+  secretMatched Boolean
+  bodySha256    String               @db.Char(64)
+  result        PaymentWebhookResult
+  processedAt   DateTime?
+
+  @@index([paymentId, receivedAt])
+}
+
+/// История заказа: каждый применённый и каждый отклонённый переход статуса. Пишет только модуль
+/// переходов (src/payments). fromState и toState — имена значений enum, соответствующего subject.
+/// Удаляется только вместе с заказом.
+///
+/// CHECK: fromState и toState — имена в формате ^[A-Z_]{1,32}$; у APPLIED toState заполнен;
+/// у PAYMENT_ATTEMPT указан paymentId, у PAYMENT_OPERATION — operationId.
+model OrderEvent {
+  id          String            @id @default(uuid(7)) @db.Uuid
+  orderId     String            @db.Uuid
+  order       Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  paymentId   String?           @db.Uuid
+  payment     Payment?          @relation(fields: [paymentId], references: [id], onDelete: NoAction)
+  operationId String?           @db.Uuid
+  operation   PaymentOperation? @relation(fields: [operationId], references: [id], onDelete: NoAction)
+  subject     OrderEventSubject
+  outcome     OrderEventOutcome
+  fromState   String?           @db.VarChar(32)
+  toState     String?           @db.VarChar(32)
+  source      OrderEventSource
+  /// Пользователь-инициатор (админ). Внешний ключ появится вместе с таблицей пользователей (этап 9)
+  actorUserId String?           @db.Uuid
+  /// Машинный код причины (например, ORDER_CANCELLED, AMOUNT_MISMATCH); без персональных данных
+  reasonCode  String?           @db.VarChar(64)
+  /// Небольшие технические подробности (коды банка, id транзакции); без персональных данных
+  details     Json?
+  createdAt   DateTime          @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([paymentId])
+  @@index([operationId])
 }

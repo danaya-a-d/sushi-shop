@@ -64,7 +64,7 @@ export async function prepareTestDatabase(): Promise<void> {
   const prisma = createPrismaClient(connectionString);
   try {
     await prisma.$executeRawUnsafe(
-      'TRUNCATE "OrderItem", "Order", "GuestSession", "_CategoryToProduct", "Product", "Category" RESTART IDENTITY CASCADE',
+      'TRUNCATE "OrderEvent", "PaymentWebhookEvent", "PaymentOperation", "Payment", "OrderItem", "Order", "GuestSession", "_CategoryToProduct", "Product", "Category" RESTART IDENTITY CASCADE',
     );
     await seedCatalog(prisma);
     await prisma.product.create({
