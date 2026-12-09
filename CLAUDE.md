@@ -127,8 +127,11 @@ API, guest checkout with server-side orders (guest session, idempotency, safe re
 
 Stage 7 (production readiness) is done: released to Production on 2026-12-01 by the runbook in
 `docs/orders-architecture.md` ("Migration rollout runbook"); Production runs in `fra1` with the Neon pooler and
-`verify-full`, and the WAF rate limit covers Production and Preview. Next: stage 8 (test online payment), then the
-other stages listed in "Planned development".
+`verify-full`, and the WAF rate limit covers Production and Preview.
+
+Stage 8a (payment schema, `OrderEvent`, the transition module; online payment not offered yet) was released to
+Production on 2026-12-09 by the same runbook. Next: stage 8b (provider client, starting a payment, `postLink`, bank
+operations), then the rest of stage 8 and the other stages listed in "Planned development".
 
 ## Communication
 

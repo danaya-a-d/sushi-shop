@@ -594,6 +594,23 @@ printed or written to `.env`.
 | Test orders | two pickup orders placed by the owner in the browser: server prices and totals, one guest session, no duplicate keys; the result page, a reload, the cart and access from another browser checked by the owner. Both deleted afterwards by a targeted script (one transaction, matched by id, number, total, session and item count; items by cascade); sessions and catalog kept |
 | WAF | rule extended to Production: Log, then 429 (see "Production tests") |
 
+### Production rollout, stage 8a (2026-12-09)
+
+By the same runbook. The migrations only add, and no environment variables changed, so steps 5–7 were not needed.
+
+| Step | Result |
+| --- | --- |
+| Neon Preview | both migrations applied 2026-12-04 00:21 UTC through the direct host; existing orders and items unchanged (21 and 28, same digests); Vercel Preview with the real API: order created (201), a repeat with the same key replayed (`Idempotent-Replayed: true`), the same key with another body 422, `online_card` 400, the owner's order 200, another session, no cookie and a random id 404, a foreign `Origin` 403. One test order and its sessions stay on Preview |
+| Old code on the new schema | the API e2e suite of `main` (`7d5d3b3`): 180 tests passed on a database with all five migrations; the PR #6 Preview (code of `main`) on the migrated Neon Preview: pages and API 200, 404, 401 |
+| PR #7 | CI green on `pull_request` and `push` (`78c7378`), no conflicts with `main` |
+| Before | Production `main` `7d5d3b3` in `fra1`; exactly the two 8a migrations pending; no orders, 8 categories, 48 products, 2 guest sessions; no name conflicts, other sessions or locks. Rechecked unchanged on 2026-12-09 |
+| Backup | Neon branch `pre-payments-foundation` (`br-holy-sun-baad64n3`) from `production` at 2026-12-04 04:05 UTC, LSN `0/24FC6D8`, no compute; still usable on 2026-12-09, since Production data had not changed. **Kept**; delete after a period of stable operation, with the owner's approval |
+| Migration | both migrations applied by the owner on 2026-12-09 at 00:24 UTC through the direct host with `verify-full`; status up to date; checksums equal to Neon Preview. Read-only check: 4 new tables (empty), 2 nullable `Order` columns, the enum values, 17 new CHECK constraints (all validated), 3 partial unique indexes (valid), `Payment_invoice_seq` (`MAXVALUE 99999999999999`, `NO CYCLE`); catalog unchanged (8 categories, 48 products, same digest) |
+| Old code after the migration | Production `dpl_HyjT5HG4BsEmcVemJZ1k23hs6GHT` (`7d5d3b3`): pages and API 200, unknown product and order 404, `POST /api/orders` without a session 401, a foreign `Origin` and `Sec-Fetch-Site: cross-site` 403; no runtime warnings or errors; the database unchanged by these checks |
+| Merge | merge commit `2b43c1f` at 00:41 UTC (pinned to the head `78c7378`); Production deployment `dpl_D5mX7LzXi8fBCCswX6ZH2bEkfdrn`, READY, `fra1`, on the production domain |
+| Smoke checks | pages and API 200; `/api/checkout/options` offers `cash` and `card_on_delivery` only; unknown product and order 404; `POST /api/guest-session` 204 with `HttpOnly; Secure; SameSite=Lax; Path=/api`; another session's order 404; `POST /api/orders` without a session 401, with a session and `online_card` or an empty body 400, without `Idempotency-Key` 400, `text/plain` 415; a foreign `Origin` 403; no runtime warnings or errors. Read-only check afterwards: all of the above unchanged, no orders, one more guest session (from the smoke check), payment tables empty |
+| Rollback | not needed. The target was Instant Rollback to `dpl_HyjT5HG4BsEmcVemJZ1k23hs6GHT`, which works with the new schema |
+
 ### Migration status
 
 | Migration | Local / test | Neon Preview | Neon Production |
@@ -601,8 +618,8 @@ printed or written to `.env`.
 | `20261017000000_init` | applied | applied | applied |
 | `20261028000000_kzt_minor_units` | applied | applied | applied |
 | `20261124000000_orders_guest_sessions` | applied | applied | applied 2026-12-01 |
-| `20261204000000_payment_enum_values` | applied | — | — |
-| `20261204000100_payments_foundation` | applied | — | — |
+| `20261204000000_payment_enum_values` | applied | applied 2026-12-04 | applied 2026-12-09 |
+| `20261204000100_payments_foundation` | applied | applied 2026-12-04 | applied 2026-12-09 |
 
 ## Order and payment status
 
@@ -1046,7 +1063,7 @@ other name or a non-local host for the browser tests.
 | 6a | Frontend: delivery fees from the API, dev rewrite | done (Preview and Production verified, see "Frontend: checkout options") |
 | 6b | Frontend: order submission, retries, order result page | done (Preview and Production verified, see "Frontend: order submission and result page") |
 | 7 | Production readiness: stable tests, CI, documentation, personal data of demo orders; the merge and the rollout (runbook) | done (released 2026-12-01, see "Production rollout, stage 7") |
-| 8 | Test online payment through Halyk ePay (provider chosen after the sandbox spike of 2026-12-03, see "Requirements for the payment stage"). Sub-stages: 8a schema, `OrderEvent`, transition module; 8b provider client, starting a payment, `postLink`, bank operations; 8c frontend; 8d reconciliation and expiry; 8e rollout | in progress: 8a implemented (see "Implementation: stage 8a"), migrations not applied to Neon |
+| 8 | Test online payment through Halyk ePay (provider chosen after the sandbox spike of 2026-12-03, see "Requirements for the payment stage"). Sub-stages: 8a schema, `OrderEvent`, transition module; 8b provider client, starting a payment, `postLink`, bank operations; 8c frontend; 8d reconciliation and expiry; 8e rollout | in progress: 8a done (released 2026-12-09, see "Production rollout, stage 8a"); next 8b |
 | 9 | Customer accounts: sign-up and sign-in, email verification, password reset, order history, linking guest orders | — |
 | 10 | Admin panel: products, orders and statuses, users, role-based access | — |
 | 11 | Final testing and polish | — |
